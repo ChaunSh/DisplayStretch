@@ -1,0 +1,37 @@
+# Real Hardware VDD (26.12.3.103) A3 & Mode B Verification Summary (2026-12-17)
+
+## 1. Elevated Release Helper Apply (A3 1920x1080@60, UAC approved)
+Command:
+  target\release\displaystretch.exe --vdd-helper apply --vdd-width 1920 --vdd-height 1080 --vdd-refresh 60 --vdd-gpu-hex <NVIDIA GeForce RTX 5060 Laptop GPU> --vdd-protocol upstream --vdd-result-hex <temp>
+Result:
+  helper_exit=0
+  VDD 配置已应用：1920×1080 @ 60 Hz，GPU「NVIDIA GeForce RTX 5060 Laptop GPU」；配置文件 C:\VirtualDisplayDriver\vdd_settings.xml。原文件已备份到 C:\VirtualDisplayDriver\vdd_settings.xml.bak-20261216-190251。 已通过 pnputil 重启 VDD 设备 ROOT\DISPLAY\0002，新配置应已生效。
+
+## 2. Live Mode A3 End-to-End Hardware Smoke (1920x1080@60 -> \\.\DISPLAY1 3200x2000)
+Command:
+  cargo test --test hardware_smoke -- --ignored --nocapture --test-threads=1
+Result (5 passed, 0 failed, 6.98s):
+  test vdd_a3_engine_end_to_end_when_vdd_present ... VDD A3 live OK: source=\\.\DISPLAY41 (1920x1080, luid=00000000:03D061CB) -> target=\\.\DISPLAY1 (3200x2000), color=SDR · R8G8B8A8 UNORM, single_gpu=true, zero_copy=true, fps=64.7, submit_ms=0.018
+  VDD A3 cleanup OK: active displays after EmergencyStop = 2 (vdd_remaining=0)
+  ok
+Post-smoke probe:
+  probe_after_smoke_exit=0
+  installed=true / pipe_reachable=true / config_present=true
+
+## 3. Elevated Release Helper Apply (Mode B 2592x1080@60, UAC approved)
+Command:
+  target\release\displaystretch.exe --vdd-helper apply --vdd-width 2592 --vdd-height 1080 --vdd-refresh 60 --vdd-gpu-hex <NVIDIA GeForce RTX 5060 Laptop GPU> --vdd-protocol upstream --vdd-result-hex <temp>
+Result:
+  helper_exit=0
+  VDD 配置已应用：2592×1080 @ 60 Hz，GPU「NVIDIA GeForce RTX 5060 Laptop GPU」；配置文件 C:\VirtualDisplayDriver\vdd_settings.xml。原文件已备份到 C:\VirtualDisplayDriver\vdd_settings.xml.bak-20261216-190549。 已通过 pnputil 重启 VDD 设备 ROOT\DISPLAY\0002，新配置应已生效。
+
+## 4. Live Mode B Ultrawide End-to-End Hardware Smoke (2592x1080@60 -> \\.\DISPLAY1 3200x2000)
+Command:
+  cargo test --test hardware_smoke -- --ignored --nocapture --test-threads=1 --skip vdd_a3_engine_end_to_end_when_vdd_present
+Result (5 passed, 0 failed, 6.99s):
+  test vdd_b_ultrawide_engine_end_to_end ... VDD Mode B live OK: virtual=2592x1080 -> target=\\.\DISPLAY1 (3200x2000), color=SDR · R8G8B8A8 UNORM, single_gpu=true, zero_copy=true, fps=64.5, submit_ms=0.018
+  VDD Mode B cleanup OK: vdd_remaining=0
+  ok
+Post-smoke probe:
+  probe_after_modeb_exit=0
+  installed=true / pipe_reachable=true / config_present=true

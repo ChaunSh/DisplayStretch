@@ -1,0 +1,90 @@
+﻿{
+    "application":  "DisplayStretch",
+    "version":  "0.1.0",
+    "generated_unix_ms":  1797443804440,
+    "display_count":  3,
+    "capture_window_count":  6,
+    "wgc_capture_supported":  true,
+    "displays":  [
+                     {
+                         "adapter_name":  "NVIDIA GeForce RTX 5060 Laptop GPU",
+                         "bits_per_color":  8,
+                         "device_kind":  "internal",
+                         "friendly_name":  "\\\\.\\DISPLAY2",
+                         "hdr_enabled":  false,
+                         "hdr_supported":  true,
+                         "height":  2000,
+                         "is_primary":  false,
+                         "is_vdd":  false,
+                         "key":  {
+                                     "adapter_luid":  84577,
+                                     "gdi_device":  "\\\\.\\DISPLAY2",
+                                     "target_id":  8449
+                                 },
+                         "output_technology":  "DisplayPort (embedded)",
+                         "refresh_hz":  164.995,
+                         "rotation_deg":  0,
+                         "sdr_white_nits":  80.0,
+                         "width":  3200,
+                         "x":  -3200,
+                         "y":  948
+                     },
+                     {
+                         "adapter_name":  "NVIDIA GeForce RTX 5060 Laptop GPU",
+                         "bits_per_color":  12,
+                         "device_kind":  "external",
+                         "friendly_name":  "27GXC",
+                         "hdr_enabled":  true,
+                         "hdr_supported":  true,
+                         "height":  2160,
+                         "is_primary":  true,
+                         "is_vdd":  false,
+                         "key":  {
+                                     "adapter_luid":  84577,
+                                     "gdi_device":  "\\\\.\\DISPLAY1",
+                                     "target_id":  8448
+                                 },
+                         "output_technology":  "HDMI",
+                         "refresh_hz":  120.0,
+                         "rotation_deg":  0,
+                         "sdr_white_nits":  80.0,
+                         "width":  3840,
+                         "x":  0,
+                         "y":  0
+                     },
+                     {
+                         "adapter_name":  "NVIDIA GeForce RTX 5060 Laptop GPU",
+                         "bits_per_color":  8,
+                         "device_kind":  "virtual",
+                         "friendly_name":  "VDD by MTT",
+                         "hdr_enabled":  false,
+                         "hdr_supported":  true,
+                         "height":  1080,
+                         "is_primary":  false,
+                         "is_vdd":  true,
+                         "key":  {
+                                     "adapter_luid":  312430400,
+                                     "gdi_device":  "\\\\.\\DISPLAY35",
+                                     "target_id":  256
+                                 },
+                         "output_technology":  "HDMI",
+                         "refresh_hz":  60.0,
+                         "rotation_deg":  0,
+                         "sdr_white_nits":  80.0,
+                         "width":  1920,
+                         "x":  3840,
+                         "y":  0
+                     }
+                 ],
+    "vdd":  {
+                "config_path":  "C:\\VirtualDisplayDriver\\vdd_settings.xml",
+                "config_present":  true,
+                "detail":  "VDD 控制管道可用（PING 已被处理），配置文件存在。",
+                "display_present":  false,
+                "installed":  true,
+                "pipe_name":  "\\\\.\\pipe\\MTTVirtualDisplayPipe",
+                "pipe_reachable":  true,
+                "probe_error":  null,
+                "ready":  true
+            }
+}

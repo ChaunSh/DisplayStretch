@@ -1,0 +1,2 @@
+smoke target: index=0 name=\\.\DISPLAY1 gdi=\\.\DISPLAY1 3200x2000 at (-3200, 948) hdr_supported=true hdr_enabled=false sdr_white=80.0
+smoke calibration OK: frames=199 elapsed=1.23s fps=162.0 last_submit_ms=0.004 color="SDR · R8G8B8A8 UNORM" hdr_active=false fallback=None

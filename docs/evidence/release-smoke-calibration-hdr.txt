@@ -1,0 +1,2 @@
+smoke target: index=1 name=27GXC gdi=\\.\DISPLAY2 3840x2160 at (0, 0) hdr_supported=true hdr_enabled=true sdr_white=80.0
+smoke calibration OK: frames=146 elapsed=1.24s fps=117.7 last_submit_ms=0.028 color="HDR scRGB · FP16 (G10 / P709)" hdr_active=true fallback=None

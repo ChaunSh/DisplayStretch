@@ -1,0 +1,7 @@
+installed=true
+pipe_reachable=true
+config_present=true
+display_present=false
+config_path=C:\VirtualDisplayDriver\vdd_settings.xml
+pipe_name=\\.\pipe\MTTVirtualDisplayPipe
+detail=VDD 控制管道可用（PING 已被处理），配置文件存在。

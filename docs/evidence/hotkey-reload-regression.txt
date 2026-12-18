@@ -1,0 +1,16 @@
+﻿cargo :    Compiling displaystretch v0.1.0 (D:\Develop\DisplayStretch)
+At line:8 char:1
++ cargo test --lib hotkey::tests::reload_releases_old_ids_and_registers ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling di...DisplayStretch):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.33s
+     Running unittests src\lib.rs (target\debug\build\displaystretch/56168ee3bf7026ac\out\displaystretch-56168ee3bf7026
+ac.exe)
+
+running 1 test
+test hotkey::tests::reload_releases_old_ids_and_registers_new_combinations ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 99 filtered out; finished in 0.06s
+

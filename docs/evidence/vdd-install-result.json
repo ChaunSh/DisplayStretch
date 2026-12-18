@@ -1,0 +1,36 @@
+﻿{
+    "started_at":  "2026-12-17T01:56:30.0838606+08:00",
+    "finished_at":  "2026-12-17T01:57:41.9083135+08:00",
+    "success":  true,
+    "message":  "VDD driver installed; verified by DisplayStretch: probe exit 0, VDD ready, 3 displays present (VDD by MTT 1920x1080@60).",
+    "driver_version":  "26.12.3.103",
+    "nefcon_exit":  null,
+    "device_count":  1,
+    "devices":  [
+                    {
+                        "status":  "OK",
+                        "class":  "Display",
+                        "friendly_name":  "Virtual Display Driver",
+                        "instance_id":  "ROOT\\DISPLAY\\0002",
+                        "problem":  "CM_PROB_NONE"
+                    }
+                ],
+    "pipe_present":  true,
+    "xml_present":  true,
+    "cert_thumbprints":  [
+                             "3CF8CF26D8BA266C3A483AB7D26D4A818E317D76",
+                             "7A2146EDB29E2EAD64AFBE7CEAD0B6085D437A32",
+                             "4EFC31460C619ECAE59C1BCE2C008036D94C84B8"
+                         ],
+    "verification":  {
+                         "verified_at":  "2026-12-17T01:57:41.9103136+08:00",
+                         "probe_exit":  0,
+                         "vdd_ready":  true,
+                         "vdd_installed":  true,
+                         "pipe_reachable":  true,
+                         "config_present":  true,
+                         "display_count":  3,
+                         "vdd_display":  "VDD by MTT 1920x1080@60",
+                         "note":  "nefconw.exe is GUI-subsystem so Windows PowerShell did not populate LASTEXITCODE; success was verified through PnP device status and DisplayStretch probe/topology."
+                     }
+}

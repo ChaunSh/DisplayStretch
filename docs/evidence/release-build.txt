@@ -1,0 +1,8 @@
+﻿cargo :    Compiling displaystretch v0.1.0 (D:\Develop\DisplayStretch)
+At line:10 char:1
++ cargo build --release 2>&1 | Out-File -FilePath 'docs\evidence\releas ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling di...DisplayStretch):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+    Finished `release` profile [optimized] target(s) in 35.94s

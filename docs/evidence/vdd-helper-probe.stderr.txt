@@ -1,0 +1,8 @@
+installed=false
+pipe_reachable=false
+config_present=false
+display_present=false
+config_path=C:\VirtualDisplayDriver\vdd_settings.xml
+pipe_name=\\.\pipe\MTTVirtualDisplayPipe
+detail=未检测到 Virtual Display Driver (MttVDD) 驱动或控制管道 \\.\pipe\MTTVirtualDisplayPipe。请先安装并启用上游 VDD。
+probe_error=找不到 VDD 控制管道 \\.\pipe\MTTVirtualDisplayPipe（驱动未运行或未安装）

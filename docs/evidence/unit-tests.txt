@@ -1,0 +1,142 @@
+﻿cargo :    Compiling displaystretch v0.1.0 (D:\Develop\DisplayStretch)
+At line:6 char:1
++ cargo test --all-targets 2>&1 | Out-File -FilePath 'docs\evidence\uni ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling di...DisplayStretch):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.95s
+     Running unittests src\lib.rs (target\debug\build\displaystretch/56168ee3bf7026ac\out\displaystretch-56168ee3bf7026
+ac.exe)
+
+running 100 tests
+test calibration::tests::active_margins_offset_content_centering ... ok
+test calibration::tests::auto_mode_b_handles_narrow_ratio_and_rounding ... ok
+test calibration::tests::auto_mode_b_swaps_canvas_for_quarter_rotation ... ok
+test calibration::tests::invalid_quads_are_rejected ... ok
+test calibration::tests::margins_are_clamped_and_safe ... ok
+test calibration::tests::homography_maps_unit_square_onto_quad ... ok
+test calibration::tests::auto_mode_b_scales_down_extreme_but_valid_ratio ... ok
+test calibration::tests::auto_mode_b_preserves_hd_baseline_and_alignment ... ok
+test calibration::tests::default_calibration_is_identity_fit ... ok
+test calibration::tests::invalid_virtual_resolutions_are_rejected ... ok
+test calibration::tests::lateral_stretch_squeezes_content_horizontally ... ok
+test calibration::tests::mode_b_full_canvas_fills_effective_rect ... ok
+test calibration::tests::non_16_9_source_gets_letterboxed_or_pillarboxed ... ok
+test calibration::tests::perspective_plan_uses_inverse_homography ... ok
+test calibration::tests::rotation_mapping_formula_samples_source_corners ... ok
+test calibration::tests::homography_handles_affine_quads_and_center_projection ... ok
+test calibration::tests::rotation_swaps_source_aspect_for_fit ... ok
+test calibration::tests::rounding_to_eight ... ok
+test engine::tests::gpu_affinity_treats_iddcx_same_adapter_name_as_single_gpu ... ok
+test engine::tests::start_request_source_label_reflects_active_mode ... ok
+test engine::tests::matching_vdd_display_reuses_exact_mode_and_gpu_only ... ok
+test hotkey::tests::reload_releases_old_ids_and_registers_new_combinations ... ignored, registers four real global hotkeys on the desktop; stop any running DisplayStretch first
+test hotkey::tests::parser_rejects_bad_or_dangerous_inputs ... ok
+test hotkey::tests::all_ids_are_distinct_and_no_repeat_is_always_added ... ok
+test hotkey::tests::parser_supports_function_keys_digits_and_win ... ok
+test hotkey::tests::parser_is_case_insensitive_and_normalizes_order ... ok
+test platform::capture_wgc::tests::pixel_format_properties_and_directx_mapping ... ok
+test hotkey::tests::parses_default_emergency_hotkey ... ok
+test platform::capture_wgc::tests::sizes_are_clamped_to_non_negative_dimensions ... ok
+test platform::capture_wgc::tests::target_helpers_preserve_handles ... ok
+test platform::display_topo::tests::advanced_color_bits_and_sdr_white ... ok
+test platform::capture_wgc::tests::session_and_frame_are_send_sync ... ok
+test platform::display_topo::tests::embedded_and_internal_technologies_are_internal ... ok
+test platform::display_topo::tests::displayport_and_usb_tunnel_are_external ... ok
+test platform::display_topo::tests::hdmi_panel_is_external_physical_not_vdd ... ok
+test platform::capture_wgc::tests::empty_error_is_no_frame_but_real_failures_are_not ... ok
+test platform::display_topo::tests::indirect_technologies_are_virtual_and_not_vdd_by_technology_alone ... ok
+test platform::display_topo::tests::joins_the_sole_leftover_pair_when_names_and_geometry_disagree ... ok
+test platform::display_topo::tests::joins_by_gdi_name_case_insensitively ... ok
+test platform::display_topo::tests::never_reuses_an_already_claimed_monitor ... ok
+test platform::display_topo::tests::rational_refresh_handles_ntsc_rates_and_zero_denominators ... ok
+test platform::display_topo::tests::joins_by_geometry_when_names_differ ... ok
+test platform::display_topo::tests::system_window_classes_are_filtered_but_app_classes_survive ... ok
+test platform::display_topo::tests::luid_is_high_word_then_low_word ... ok
+test platform::display_topo::tests::token_matching_respects_alphanumeric_boundaries ... ok
+test platform::display_topo::tests::rotations_map_to_degrees ... ok
+test platform::display_topo::tests::vdd_wins_over_internal_technology_and_virtual_is_never_external ... ok
+test platform::display_topo::tests::virtual_display_driver_names_are_vdd ... ok
+test platform::display_topo::tests::streaming_and_vr_virtual_displays_are_virtual_but_not_vdd ... ok
+test platform::render_d3d11::tests::constant_buffer_layout_matches_hlsl_alignment ... ok
+test platform::vdd_bridge::tests::all_commands_fit_the_driver_buffer_and_gpu_name_boundary_is_respected ... ok
+test platform::vdd_bridge::tests::duplicate_sections_are_collapsed ... ok
+test platform::vdd_bridge::tests::compact_and_self_closing_documents_are_supported ... ok
+test platform::vdd_bridge::tests::legacy_colon_commands_are_isolated_from_upstream ... ok
+test platform::vdd_bridge::tests::helper_parameters_roundtrip_through_parser ... ok
+test platform::vdd_bridge::tests::malformed_or_incompatible_documents_are_rejected ... ok
+test platform::vdd_bridge::tests::helper_argument_validation_rejects_bad_input ... ok
+test platform::vdd_bridge::tests::missing_sections_are_inserted_and_other_content_is_preserved ... ok
+test platform::vdd_bridge::tests::reply_decoding_handles_ascii_and_utf16le ... ok
+test platform::vdd_bridge::tests::official_fixture_matches_the_upstream_loader_model ... ok
+test platform::vdd_bridge::tests::enable_rewrites_only_the_managed_sections ... ok
+test platform::vdd_bridge::tests::run_helper_from_args_is_dormant_without_the_flag ... ok
+test platform::vdd_bridge::tests::protocol_parsing_and_wire_names ... ok
+test platform::vdd_bridge::tests::request_serde_uses_the_documented_field_names ... ok
+test platform::vdd_bridge::tests::request_validation_enforces_bounds_and_gpu_rules ... ok
+test platform::vdd_bridge::tests::gpu_name_is_xml_escaped_and_roundtrips ... ok
+test platform::vdd_bridge::tests::upstream_commands_are_formatted_like_the_driver_expects ... ok
+test platform::vdd_bridge::tests::utc_timestamp_formatting_matches_known_dates ... ok
+test platform::vdd_bridge::tests::disable_only_changes_monitor_count ... ok
+test ui::logic::tests::calibration_active_tracks_phase_or_active_mode ... ok
+test ui::logic::tests::calibration_checks_only_the_target_and_confirmation ... ok
+test ui::logic::tests::external_physical_target_starts_without_confirmation ... ok
+test ui::logic::tests::keyboard_nudge_steps_and_clamps ... ok
+test ui::logic::tests::mapping_text_reads_like_source_to_target ... ok
+test ui::logic::tests::missing_target_is_blocked_even_when_previously_selected ... ok
+test profile_store::tests::profiles_do_not_serialize_volatile_target_or_window_handles ... ok
+test ui::logic::tests::no_target_is_never_auto_selected_and_blocks_start ... ok
+test ui::logic::tests::nudge_cycle_wraps_both_ways ... ok
+test ui::logic::tests::primary_or_virtual_target_requires_confirmation ... ok
+test ui::logic::tests::profiles_do_not_capture_target_or_window_identity ... ok
+test platform::vdd_bridge::tests::config_errors_are_reported_without_touching_files ... ok
+test ui::logic::tests::switch_validation_reapplies_mode_requirements ... ok
+test ui::logic::tests::vdd_modes_blocked_specifically_while_a1_a2_remain_usable ... ok
+test ui::logic::tests::window_mode_needs_a_window_and_rejects_minimized_or_closed_window ... ok
+test ui::tests::default_export_path_is_in_documents ... ok
+test ui::tests::unused_path_import_is_intentional ... ok
+test ui::tests::wide_is_nul_terminated ... ok
+test profile_store::tests::invalid_numeric_values_are_clamped_in_memory_but_file_is_untouched ... ok
+test profile_store::tests::missing_settings_fields_get_defaults_and_a_warning ... ok
+test platform::vdd_bridge::tests::result_file_paths_are_confined_to_the_temp_directory ... ok
+test profile_store::tests::profiles_crud_roundtrip_and_duplicate_names ... ok
+test profile_store::tests::profile_export_import_merges_without_overwriting ... ok
+test profile_store::tests::settings_roundtrip_keeps_all_fields ... ok
+test profile_store::tests::corrupt_settings_file_falls_back_without_overwriting ... ok
+test profile_store::tests::corrupt_profiles_fall_back_and_are_preserved ... ok
+test platform::vdd_bridge::tests::atomic_write_backs_up_and_verifies ... ok
+test platform::vdd_bridge::tests::pipe_commands_are_transmitted_verbatim_as_utf16le ... ok
+test platform::vdd_bridge::tests::pipe_ping_roundtrip_reads_pong_and_writes_utf16le_without_nul ... ok
+test platform::render_d3d11::tests::embedded_hlsl_compiles_with_fxc ... ok
+test platform::vdd_bridge::tests::pipe_transport_bounds_timeouts_and_reports_missing_pipes ... ok
+
+test result: ok. 99 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.05s
+
+     Running unittests src\main.rs (target\debug\build\displaystretch/4bd0ea6fcbc0a45e\out\displaystretch-4bd0ea6fcbc0a
+45e.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\hardware_smoke.rs (target\debug\build\displaystretch/6eeca03bd057720d\out\hardware_smoke-6eeca03bd05
+7720d.exe)
+
+running 6 tests
+test calibration_overlay_renders_on_real_gpu ... ignored, requires an interactive Windows desktop with a display; briefly opens a topmost window
+test diagnose_topology_snapshot ... ignored, diagnostic only; prints the real display topology on this machine
+test engine_a1_then_main_thread_wgc_survives_mta_lifecycle ... ignored, requires an interactive Windows desktop; verifies engine thread exit does not tear down WinRT MTA before subsequent WGC capture
+test vdd_a3_engine_end_to_end_when_vdd_present ... ignored, requires an interactive Windows desktop with VDD installed and advertising 1920x1080@60; briefly opens a topmost window and attaches/detaches the virtual display
+test vdd_b_ultrawide_engine_end_to_end ... ignored, requires an interactive Windows desktop with VDD advertising 2592x1080@60 (from calibration k=1.5 on 3200x2000); verifies Mode B ultrawide capture and cleanup
+test wgc_monitor_capture_and_shader_binding_work_together ... ignored, requires an interactive Windows desktop and a capturable primary monitor; briefly opens a topmost window
+
+test result: ok. 0 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests examples\hw_probe.rs (target\debug\build\displaystretch/0928911034654acf\out\hw_probe-0928911034
+654acf.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

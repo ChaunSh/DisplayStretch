@@ -1,0 +1,29 @@
+﻿cargo :    Compiling displaystretch v0.1.0 (D:\Develop\DisplayStretch)
+At line:2 char:1
++ cargo test --test hardware_smoke -- --ignored --nocapture --test-thre ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling di...DisplayStretch):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.65s
+     Running tests\hardware_smoke.rs (target\debug\build\displaystretch/6eeca03bd057720d\out\hardware_smoke-6eeca03bd05
+7720d.exe)
+
+running 5 tests
+test calibration_overlay_renders_on_real_gpu ... calibration smoke OK on \\.\DISPLAY1 (3200×2000), color=SDR · R8G8B8A8 UNORM, last_submit_ms=0.012
+ok
+test diagnose_topology_snapshot ... [0] \\.\DISPLAY1 | gdi=\\.\DISPLAY1 | luid=00000000:000148B3 target=8449 | 3200x2000@164.995 at (-3200,948) kind=Internal primary=false vdd=false hdr_supported=true hdr_enabled=false white=80.0
+[1] 27GXC | gdi=\\.\DISPLAY2 | luid=00000000:000148B3 target=8448 | 3840x2160@120 at (0,0) kind=External primary=true vdd=false hdr_supported=true hdr_enabled=true white=80.0
+ok
+test engine_a1_then_main_thread_wgc_survives_mta_lifecycle ... MTA lifecycle regression OK: A1 engine exit followed by main-thread WGC succeeded
+ok
+test vdd_b_ultrawide_engine_end_to_end ... VDD Mode B live OK: virtual=2592x1080 -> target=\\.\DISPLAY1 (3200x2000), color=SDR · R8G8B8A8 UNORM, single_gpu=true, zero_copy=true, fps=64.5, submit_ms=0.018
+VDD Mode B cleanup OK: vdd_remaining=0
+ok
+test wgc_monitor_capture_and_shader_binding_work_together ... WGC frame 1: texture=(3840, 2160) content=(3840, 2160) format=Bgra8Unorm
+WGC frame 2: texture=(3840, 2160) content=(3840, 2160) format=Bgra8Unorm
+WGC frame 3: texture=(3840, 2160) content=(3840, 2160) format=Bgra8Unorm
+ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 6.99s
+
