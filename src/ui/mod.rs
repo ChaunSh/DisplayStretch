@@ -7,6 +7,7 @@
 //! hand. Closing the panel destroys its window and drops the whole egui + D3D11
 //! stack; the tray hidden window keeps the message loop alive until “退出”.
 
+mod live;
 pub(crate) mod logic;
 mod panel;
 mod preview;
@@ -134,6 +135,7 @@ pub(crate) enum ConfirmAction {
 #[derive(Clone)]
 pub(crate) struct PendingConfirm {
     pub(crate) action: ConfirmAction,
+    target: Option<crate::model::MonitorKey>,
     pub(crate) heading: String,
     pub(crate) body: String,
     pub(crate) confirm_label: String,
@@ -233,6 +235,8 @@ pub(crate) struct UiState {
     /// Kept separately from `panel` so it is known even while `panel` is
     /// temporarily taken out for rendering.
     panel_hwnd: Option<HWND>,
+    checked_output: Option<crate::model::MonitorKey>,
+    topology_dirty: bool,
     needs_panel_recreate: Option<String>,
     panel_failure_count: u32,
     last_panel_failure: Option<Instant>,
@@ -269,6 +273,8 @@ impl UiState {
             tray: None,
             panel: None,
             panel_hwnd: None,
+            checked_output: None,
+            topology_dirty: false,
             needs_panel_recreate: None,
             panel_failure_count: 0,
             last_panel_failure: None,
@@ -353,8 +359,7 @@ impl UiState {
     // -- start / stop / calibration ----------------------------------------
 
     /// Validate and start `mode`, using the same confirmation flow for the top
-    /// button, the tray menu and the "开始输出" path. Never auto-selects a
-    /// target and never starts a mode whose requirements are unmet.
+    /// button and the tray menu, including the resolved automatic target.
     pub(crate) fn request_start(&mut self, mode: OutputMode) {
         let settings = self.settings();
         let snapshot = self.snapshot();
@@ -376,6 +381,7 @@ impl UiState {
                 .unwrap_or_else(|| "（未知显示器）".into());
             self.ui.confirm = Some(PendingConfirm {
                 action: ConfirmAction::Start(mode),
+                target: check.target.map(|d| d.key),
                 heading: "确认在此目标上启动输出？".into(),
                 body: format!(
                     "{reason}\n\n目标：{target}\n\n如果继续，输出窗口会全屏覆盖在该显示器上。请确认你熟悉停止方式（控制面板、托盘或紧急快捷键）。"
@@ -406,6 +412,7 @@ impl UiState {
                     .unwrap_or_else(|| "（未知显示器）".into());
                 self.ui.confirm = Some(PendingConfirm {
                     action: ConfirmAction::Calibration,
+                    target: logic::selected_display(&settings, &snapshot).map(|d| d.key.clone()),
                     heading: "确认在此目标上进入校准？".into(),
                     body: format!(
                         "{reason}\n\n目标：{target}\n\n校准会在该显示器上全屏显示参考图形。进入后可以在副屏上直接拖动四个角点手柄，也可以使用控制面板里的键盘微调。"
@@ -418,7 +425,15 @@ impl UiState {
         }
     }
 
-    pub(crate) fn execute_confirm(&mut self, action: ConfirmAction) {
+    pub(crate) fn execute_confirm(&mut self, pending: PendingConfirm) {
+        let action = pending.action;
+        if !matches!(action, ConfirmAction::Exit)
+            && !logic::selected_display(&self.settings(), &self.snapshot())
+                .is_some_and(|d| pending.target.as_ref() == Some(&d.key))
+        {
+            self.set_toast(ToastKind::Error, "输出目标已变化，请重新核对屏幕。");
+            return;
+        }
         match action {
             ConfirmAction::Start(mode) => {
                 let settings = self.settings();
@@ -508,6 +523,7 @@ impl UiState {
     pub(crate) fn request_exit(&mut self) {
         self.ui.confirm = Some(PendingConfirm {
             action: ConfirmAction::Exit,
+            target: None,
             heading: "退出 DisplayStretch？".into(),
             body: "控制面板和托盘图标会关闭，正在输出的画面会停止并由主程序释放引擎与虚拟屏。\
                    当前设置会先写入磁盘。"
@@ -992,6 +1008,7 @@ impl UiState {
         match panel::PanelState::create(self) {
             Ok(panel) => {
                 let hwnd = panel.hwnd;
+                self.checked_output = None;
                 self.panel = Some(panel);
                 self.panel_hwnd = Some(hwnd);
                 unsafe {
@@ -1048,6 +1065,26 @@ impl UiState {
     }
 
     fn render_panel_tick(&mut self) {
+        // An external monitor can be Windows' primary. Do this once on start
+        // or reopen, with the panel in place for synchronous WM_DPICHANGED.
+        if let Some(hwnd) = self.panel_hwnd {
+            let destination = {
+                let snapshot = lock_or_recover(&self.shared.snapshot);
+                let output = snapshot
+                    .active_target
+                    .as_ref()
+                    .filter(|_| snapshot.active_mode.is_some());
+                if self.checked_output.as_ref() != output {
+                    self.checked_output = output.cloned();
+                    output.and_then(|key| panel::uncovered_desktop(&snapshot.displays, key))
+                } else {
+                    None
+                }
+            };
+            if let Some((target, desktop)) = destination {
+                panel::keep_controls_visible(hwnd, &target, &desktop);
+            }
+        }
         let Some(mut panel) = self.panel.take() else {
             return;
         };
@@ -1144,6 +1181,9 @@ impl UiState {
 
     fn on_tray_tick(&mut self, hwnd: HWND) {
         self.poll_dirty();
+        if std::mem::take(&mut self.topology_dirty) {
+            self.send_command(EngineCommand::RefreshDisplays);
+        }
         let phase = lock_or_recover(&self.shared.snapshot).phase;
         if self.tray_tip_phase != Some(phase) {
             let tooltip = self.tray_tooltip(phase);
@@ -1170,6 +1210,16 @@ impl UiState {
                     _ => {}
                 }
                 LRESULT(0)
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
+                self.topology_dirty = true;
+                LRESULT(0)
+            }
+            // DBT_DEVNODES_CHANGED also fires when an HDMI panel is plugged
+            // in but the active desktop stays at the same resolution.
+            windows::Win32::UI::WindowsAndMessaging::WM_DEVICECHANGE if wparam.0 == 7 => {
+                self.topology_dirty = true;
+                LRESULT(1)
             }
             m if m != 0 && m == self.taskbar_created_msg => {
                 log::info!("Explorer 任务栏已重建（TaskbarCreated），重新添加托盘图标");

@@ -135,6 +135,8 @@ struct ActiveSession {
     mode: ActiveMode,
     target_key: MonitorKey,
     target_name: String,
+    target_origin: (i32, i32),
+    mirror_source: Option<MonitorKey>,
     output: OutputSurface,
     window_hwnd: Option<isize>,
     virtual_monitor: Option<MonitorKey>,
@@ -187,6 +189,7 @@ struct Engine {
     next_seq: u64,
     started: Instant,
     session: Option<ActiveSession>,
+    desktop_restore: Option<display_topo::DesktopRestore>,
     vdd_owned: bool,
     vdd_config: Option<VddConfigKey>,
     last_a_mode: OutputMode,
@@ -209,6 +212,7 @@ impl Engine {
             next_seq: 1,
             started: Instant::now(),
             session: None,
+            desktop_restore: None,
             vdd_owned: false,
             vdd_config: None,
             last_a_mode,
@@ -217,7 +221,7 @@ impl Engine {
         engine.update_snapshot(|snapshot| {
             snapshot.phase = EnginePhase::Idle;
             snapshot.status_headline = "空闲 · 等待开始输出".into();
-            snapshot.status_detail = "请手动选择输出目标；开始输出前会显示捕获源 → 目标屏映射。逃生热键 Ctrl+Alt+Shift+Esc 可随时停止输出。".into();
+            snapshot.status_detail = "内置屏优先作为信号源。开始输出时将自动检查扩展模式。".into();
             snapshot.logs.clear();
             snapshot.next_log_seq = 0;
         });
@@ -226,6 +230,25 @@ impl Engine {
 
     fn run(&mut self) {
         self.refresh_all(true);
+        // 0.1.x captured the Windows primary. An old internal target can
+        // therefore become the source on upgrade. Never mirror it onto itself.
+        {
+            let displays = self.snapshot().displays;
+            let mut settings = lock_settings(&self.shared);
+            if settings.mode == OutputMode::MirrorPrimary
+                && settings.mirror_source.is_none()
+                && settings.mirror_display(&displays).is_some_and(|d| {
+                    d.device_kind == DeviceKind::Internal
+                        && settings.target.as_ref().is_some_and(|k| {
+                            k.same_connector(&d.key)
+                                || (k.target_id == d.key.target_id
+                                    && k.gdi_device.eq_ignore_ascii_case(&d.key.gdi_device))
+                        })
+                })
+            {
+                settings.target = None;
+            }
+        }
         let summary = {
             let snapshot = self.snapshot();
             format!(
@@ -413,7 +436,7 @@ impl Engine {
     // ------------------------------------------------------------------
 
     fn refresh_all(&mut self, log_summary: bool) {
-        let displays = display_topo::enumerate_displays();
+        let displays = display_topo::connected_displays();
         let windows = display_topo::list_capture_windows();
         let mut vdd = vdd_bridge::probe();
         vdd.display_present = displays.iter().any(|display| display.is_vdd);
@@ -605,11 +628,146 @@ impl Engine {
     // Start output (A1 / A2 / A3 / B)
     // ------------------------------------------------------------------
 
+    // Resolve once before switching Windows modes, then rebind by adapter/target
+    // rather than reusing HMONITORs, coordinates or GDI names from a clone.
+    fn prepare_desktop(
+        &mut self,
+        settings: &AppSettings,
+        mirror: bool,
+    ) -> Result<AppSettings, StartFailure> {
+        self.update_snapshot(|s| s.desktop_notice = None);
+        let connected = display_topo::connected_displays();
+        // Keep automatic routing bound to the devices the user last saw.
+        // Replacing an unplugged target is a new decision, not a continuation.
+        let previous = self.snapshot().displays;
+        let mut request = settings.clone();
+        if let Some(chosen) = settings.output_display(&previous) {
+            request.target = Some(chosen.key.clone());
+        }
+        if mirror {
+            if let Some(chosen) = settings.mirror_display(&previous) {
+                request.mirror_source = Some(chosen.key.clone());
+            }
+        }
+        let settings = &request;
+        let target = settings.output_display(&connected).ok_or_else(|| {
+            StartFailure::new(
+                "输出目标不可用",
+                "请连接外接屏，或在输出控制页选择输出目标。",
+            )
+        })?;
+        let source = if mirror {
+            let d = settings
+                .mirror_display(&connected)
+                .ok_or_else(|| StartFailure::new("信号源不可用", "请选择已连接的信号源屏幕。"))?;
+            if d.key.same_connector(&target.key) {
+                return Err(StartFailure::new(
+                    "信号源与目标相同",
+                    "屏幕镜像需要两个不同的显示器。",
+                ));
+            }
+            Some(d)
+        } else {
+            None
+        };
+        let needs_desktop = needs_extension(&connected, source, target);
+        let switched = display_topo::DesktopRestore::extend_if_needed(needs_desktop)
+            .map_err(|e| StartFailure::new("显示模式切换失败", e))?;
+        let changed = switched.is_some();
+        if let Some(restore) = switched {
+            if self.desktop_restore.is_none() {
+                self.desktop_restore = Some(restore);
+            }
+            self.log_event(
+                LogLevel::Info,
+                "已切换为 Windows 扩展模式，正在重新识别显示器",
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let active = display_topo::enumerate_displays();
+            let resolve = |d: &DisplayInfo| active.iter().find(|a| a.key.same_connector(&d.key));
+            let bound_source = source.and_then(resolve);
+            if let Some(bound) = resolve(target) {
+                if (!mirror
+                    || bound_source.is_some_and(|d| d.key.gdi_device != bound.key.gdi_device))
+                    && (!changed
+                        || (display_topo::independent_desktops()
+                            && (!needs_desktop
+                                || active.iter().filter(|d| !d.is_vdd).count() >= 2)))
+                {
+                    let mut pinned = settings.clone();
+                    pinned.target = Some(bound.key.clone());
+                    if mirror {
+                        pinned.mirror_source = bound_source.map(|d| d.key.clone());
+                    }
+                    if changed {
+                        if let Some(restore) = &mut self.desktop_restore {
+                            restore.remember(&active);
+                        }
+                    }
+                    self.update_snapshot(|s| {
+                        s.displays = active;
+                        s.extended_by_app = self.desktop_restore.is_some();
+                    });
+                    return Ok(pinned);
+                }
+            }
+            if !changed
+                || Instant::now() >= deadline
+                || self
+                    .shared
+                    .escape_requested
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(StartFailure::new(
+                    "显示器未就绪",
+                    "无法建立独立的扩展桌面，已取消输出。请检查屏幕连接或按 Win + P 选择扩展。",
+                ));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn restore_desktop(&mut self) {
+        if let Some(restore) = self.desktop_restore.take() {
+            match restore.restore() {
+                Ok(()) => self.log_event(LogLevel::Info, "已恢复输出前的 Windows 显示模式"),
+                Err(error) => {
+                    self.update_snapshot(|s| s.desktop_notice = Some(error.clone()));
+                    self.log_event(LogLevel::Warn, error);
+                }
+            }
+            self.update_snapshot(|s| s.extended_by_app = false);
+        }
+        let displays = display_topo::connected_displays();
+        self.update_snapshot(|s| {
+            s.active_source = None;
+            s.displays = displays;
+        });
+    }
+
+    fn start_settings(&self) -> AppSettings {
+        let mut settings = self.settings();
+        let snapshot = self
+            .shared
+            .snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if snapshot.phase == EnginePhase::Stopping {
+            // A mode switch must not redirect an existing automatic choice
+            // if another external monitor was connected in the meantime.
+            settings.target = snapshot.active_target.clone().or(settings.target);
+        }
+        settings
+    }
+
     fn start_output(&mut self, mode: OutputMode) {
         if self.session.is_some() {
             self.stop_session(StopReason::Switch);
         }
-        let settings = self.settings();
+        let mut settings = self.start_settings();
+        settings.mode = mode;
         self.update_snapshot(|snapshot| {
             snapshot.phase = EnginePhase::Starting;
             snapshot.active_mode = None;
@@ -617,8 +775,7 @@ impl Engine {
             snapshot.last_error = None;
             snapshot.emergency_triggered = false;
             snapshot.status_headline = format!("正在准备 {}", mode.label());
-            snapshot.status_detail =
-                "正在校验捕获源、目标显示器以及（虚拟屏模式的）VDD 状态…".into();
+            snapshot.status_detail = "正在检查信号源、输出目标和 Windows 显示模式…".into();
             snapshot.perf = PerfStats::default();
             snapshot.hdr_requested = settings.hdr_enabled;
             snapshot.hdr_active = false;
@@ -636,23 +793,31 @@ impl Engine {
                     .target
                     .as_ref()
                     .map(|key| key.gdi_device.as_str())
-                    .unwrap_or("未选择"),
+                    .unwrap_or("自动选择外接屏"),
                 start_request_source_label(mode, &settings.source)
             ),
         );
 
         let vdd_state_before = (self.vdd_owned, self.vdd_config.clone());
-        match self.try_start_output(mode, &settings) {
+        match self
+            .prepare_desktop(&settings, mode == OutputMode::MirrorPrimary)
+            .and_then(|pinned| self.try_start_output(mode, &pinned))
+        {
             Ok(session) => {
                 if mode != OutputMode::VirtualWide {
                     self.last_a_mode = mode;
                 }
                 let hwnd = session.output.hwnd();
                 let headline = session.source_summary.clone();
+                let active_source = session
+                    .mirror_source
+                    .clone()
+                    .or_else(|| session.virtual_monitor.clone());
+                lock_settings(&self.shared).mode = mode;
                 let detail = if mode == OutputMode::Window {
                     "Windows 扩展屏输出中。若窗口最小化、关闭或被捕获保护，输出会立即安全停止；受 DRM/HDCP 保护的窗口可能只能得到黑屏提示。"
                 } else {
-                    "Windows 扩展屏输出中；未切换系统复制模式。关闭控制面板不会停止输出；逃生热键可立即隐藏并释放输出。"
+                    "关闭控制面板后输出会继续，可从系统托盘重新打开。"
                 };
                 let target_key = session.target_key.clone();
                 let target_name = session.target_name.clone();
@@ -685,6 +850,8 @@ impl Engine {
                 self.update_snapshot(|snapshot| {
                     snapshot.phase = EnginePhase::Running;
                     snapshot.active_mode = Some(ActiveMode::Output(mode));
+                    snapshot.active_source = active_source;
+                    snapshot.source_summary = headline.clone();
                     snapshot.active_target = Some(target_key);
                     snapshot.active_target_name = target_name;
                     snapshot.output_size = output_size;
@@ -764,6 +931,7 @@ impl Engine {
                 if changed && self.vdd_owned {
                     self.disable_vdd_best_effort("启动失败后的 VDD 回滚", true);
                 }
+                self.restore_desktop();
                 self.update_snapshot(|snapshot| {
                     snapshot.perf = PerfStats::default();
                     snapshot.zero_copy = false;
@@ -785,12 +953,7 @@ impl Engine {
             .target
             .clone()
             .filter(MonitorKey::is_valid)
-            .ok_or_else(|| {
-                StartFailure::new(
-                    "未选择输出目标",
-                    "请在“输出控制”中手动选择一个外接物理显示器。程序不会自动匹配 EDID。",
-                )
-            })?;
+            .ok_or_else(|| StartFailure::new("未选择输出目标", "请在“输出控制”中选择输出目标。"))?;
 
         let displays = display_topo::enumerate_displays();
         let target = displays
@@ -817,35 +980,32 @@ impl Engine {
 
         match mode {
             OutputMode::MirrorPrimary => {
-                let primary = displays
-                    .iter()
-                    .find(|display| display.is_primary)
-                    .cloned()
+                let source = settings
+                    .mirror_display(&displays)
+                    .filter(|s| s.key.gdi_device != target.key.gdi_device)
                     .ok_or_else(|| {
-                        StartFailure::new(
-                            "找不到 Windows 主屏",
-                            "无法解析主显示器，不能启动 A1 主屏镜像。",
-                        )
+                        StartFailure::new("信号源不可用", "请选择与输出目标不同的屏幕。")
                     })?;
-                let handle = display_topo::primary_monitor_handle();
-                if handle == 0 {
-                    return Err(StartFailure::new(
-                        "找不到 Windows 主屏",
-                        "无法取得主显示器 HMONITOR。",
-                    ));
-                }
-                source_display_luid = Some(primary.key.adapter_luid);
+                let handle =
+                    display_topo::monitor_handle_for_key(&source.key).ok_or_else(|| {
+                        StartFailure::new("信号源已断开", "无法定位所选屏幕，请刷新设备列表。")
+                    })?;
+                source_display_luid = Some(source.key.adapter_luid);
                 capture_target = CaptureTarget::Monitor(handle);
                 source_summary = format!(
-                    "主屏 {}×{}（{}）→ {}",
-                    primary.width, primary.height, primary.key.gdi_device, target_display_name
+                    "{} {}×{}（{}）→ {}",
+                    source.device_kind.label(),
+                    source.width,
+                    source.height,
+                    source.key.gdi_device,
+                    target_display_name
                 );
             }
             OutputMode::Window => {
                 let (hwnd, saved_title) = settings.source.window().ok_or_else(|| {
                     StartFailure::new(
                         "A2 尚未选择窗口",
-                        "请在“输出控制”的捕获源列表中选择一个仍然打开的窗口。",
+                        "请在左侧“信号源”下拉框中选择一个仍然打开的窗口。",
                     )
                 })?;
                 if hwnd == 0 {
@@ -1106,6 +1266,31 @@ impl Engine {
             }
         }
 
+        // VDD attachment can renumber GDI desktops or change their origins.
+        let target = if let Some(virtual_source) = &virtual_monitor {
+            let active = display_topo::enumerate_displays();
+            let current = settings
+                .output_display(&active)
+                .filter(|d| {
+                    d.key.gdi_device != virtual_source.key.gdi_device
+                        && (d.width, d.height) == (target.width, target.height)
+                })
+                .ok_or_else(|| {
+                    StartFailure::new(
+                        "扩展屏布局已变化",
+                        "虚拟屏与目标屏必须位于不同的独立桌面，请重新选择。",
+                    )
+                })?;
+            if !display_topo::independent_desktops() {
+                return Err(StartFailure::new(
+                    "虚拟屏未独立扩展",
+                    "未能建立独立的虚拟扩展桌面，请检查显示设置。",
+                ));
+            }
+            current.clone()
+        } else {
+            target
+        };
         let options = OutputCreateOptions {
             x: target.x,
             y: target.y,
@@ -1203,6 +1388,10 @@ impl Engine {
             mode: ActiveMode::Output(mode),
             target_key: target.key.clone(),
             target_name: target_display_name,
+            target_origin: (target.x, target.y),
+            mirror_source: (mode == OutputMode::MirrorPrimary)
+                .then(|| settings.mirror_source.clone())
+                .flatten(),
             output,
             window_hwnd,
             virtual_monitor: virtual_monitor.map(|display| display.key),
@@ -1235,7 +1424,7 @@ impl Engine {
         if self.session.is_some() {
             self.stop_session(StopReason::Switch);
         }
-        let settings = self.settings();
+        let settings = self.start_settings();
         self.update_snapshot(|snapshot| {
             snapshot.phase = EnginePhase::Starting;
             snapshot.active_mode = None;
@@ -1248,12 +1437,12 @@ impl Engine {
             snapshot.zero_copy = false;
             snapshot.single_gpu = false;
         });
-        self.log_event(
-            LogLevel::Info,
-            "进入校准模式：输出目标由用户选择，校准图形由 HLSL 直接绘制",
-        );
+        self.log_event(LogLevel::Info, "进入校准模式，校准图形由 HLSL 直接绘制");
 
-        match self.try_start_calibration(&settings) {
+        match self
+            .prepare_desktop(&settings, false)
+            .and_then(|pinned| self.try_start_calibration(&pinned))
+        {
             Ok(session) => {
                 let hwnd = session.output.hwnd();
                 let output_size = [session.output.size().0, session.output.size().1];
@@ -1305,7 +1494,10 @@ impl Engine {
                     self.log_event(LogLevel::Warn, format!("校准输出 HDR 回退 SDR：{reason}"));
                 }
             }
-            Err(failure) => self.set_error(failure.headline, failure.detail),
+            Err(failure) => {
+                self.restore_desktop();
+                self.set_error(failure.headline, failure.detail);
+            }
         }
     }
 
@@ -1354,6 +1546,8 @@ impl Engine {
             mode: ActiveMode::Calibration,
             target_key: target.key.clone(),
             target_name: target_display_name,
+            target_origin: (target.x, target.y),
+            mirror_source: None,
             output,
             window_hwnd: None,
             virtual_monitor: None,
@@ -1433,6 +1627,17 @@ impl Engine {
                 .iter()
                 .find(|display| display.key == target_key)
                 .cloned();
+            if session
+                .mirror_source
+                .as_ref()
+                .is_some_and(|key| !displays.iter().any(|d| d.key == *key))
+                || !display_topo::independent_desktops()
+            {
+                return Some(StartFailure::new(
+                    "显示布局已变化",
+                    "信号源已断开或 Windows 已退出扩展模式，输出已停止。",
+                ));
+            }
             self.update_snapshot(|snapshot| snapshot.displays = displays);
             match target {
                 None => {
@@ -1442,7 +1647,12 @@ impl Engine {
                     ));
                 }
                 Some(display) => {
-                    if (display.width, display.height) != expected_size {
+                    if (display.x, display.y) != session.target_origin {
+                        failure = Some(StartFailure::new(
+                            "目标位置已变化",
+                            "显示器位置已变化，请重新开始输出。",
+                        ));
+                    } else if (display.width, display.height) != expected_size {
                         failure = Some(StartFailure::new(
                             "目标显示器模式已变化",
                             format!(
@@ -1863,8 +2073,10 @@ impl Engine {
             }
         }
 
-        let now = Instant::now();
-        let _ = now;
+        self.update_snapshot(|s| s.active_source = None);
+        if !is_switch {
+            self.restore_desktop();
+        }
         match reason {
             StopReason::User => {
                 self.update_snapshot(|snapshot| {
@@ -1898,7 +2110,6 @@ impl Engine {
                 self.update_snapshot(|snapshot| {
                     snapshot.phase = EnginePhase::Stopping;
                     snapshot.active_mode = None;
-                    snapshot.active_target = None;
                     snapshot.source_summary = "—".into();
                     snapshot.output_size = None;
                     snapshot.capture_size = None;
@@ -2167,9 +2378,28 @@ fn wait_for_vdd_display(
     }
 }
 
+fn needs_extension(
+    connected: &[DisplayInfo],
+    source: Option<&DisplayInfo>,
+    target: &DisplayInfo,
+) -> bool {
+    let physical = |d: &&DisplayInfo| {
+        !d.is_vdd && matches!(d.device_kind, DeviceKind::Internal | DeviceKind::External)
+    };
+    !target.has_desktop()
+        || source.is_some_and(|d| !d.has_desktop())
+        || (connected.iter().filter(physical).count() >= 2
+            && connected
+                .iter()
+                .filter(physical)
+                .filter(|d| d.has_desktop())
+                .count()
+                < 2)
+}
+
 fn start_request_source_label(mode: OutputMode, source: &crate::model::SourceChoice) -> String {
     match mode {
-        OutputMode::MirrorPrimary => "主屏（Windows 主显示器）".to_string(),
+        OutputMode::MirrorPrimary => "屏幕镜像（默认优先内置屏）".to_string(),
         OutputMode::Window => source.label(),
         OutputMode::VirtualStandard => "VDD 16:9 虚拟屏".to_string(),
         OutputMode::VirtualWide => "VDD 宽幅虚拟屏".to_string(),
@@ -2326,6 +2556,50 @@ mod tests {
     }
 
     #[test]
+    fn mode_switch_pins_only_the_running_target_without_changing_the_auto_preference() {
+        let shared = SharedControl::default();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let engine = Engine::new(shared, rx);
+        let key = display("HDMI", 2, "GPU", 3840, 2160, 60., false).key;
+        engine.update_snapshot(|s| {
+            s.phase = EnginePhase::Stopping;
+            s.active_target = Some(key.clone());
+        });
+        assert_eq!(engine.start_settings().target, Some(key));
+        assert!(engine.settings().target.is_none());
+        engine.update_snapshot(|s| s.phase = EnginePhase::Idle);
+        assert!(engine.start_settings().target.is_none());
+    }
+
+    #[test]
+    fn extension_is_requested_for_laptop_only_and_external_only_even_with_vdd() {
+        let mut laptop = display("internal", 1, "GPU", 3200, 2000, 165., false);
+        laptop.device_kind = DeviceKind::Internal;
+        let mut external = display("hdmi", 2, "GPU", 3840, 2160, 120., false);
+        let vdd = display("vdd", 3, "GPU", 1920, 1080, 60., true);
+        let connected = [laptop.clone(), external.clone(), vdd.clone()];
+        assert!(!needs_extension(&connected, Some(&laptop), &external));
+        assert!(!needs_extension(
+            &[laptop.clone(), vdd.clone()],
+            None,
+            &laptop
+        ));
+        laptop.width = 0;
+        assert!(needs_extension(
+            &[laptop.clone(), external.clone(), vdd.clone()],
+            None,
+            &external
+        ));
+        laptop.width = 3200;
+        external.width = 0;
+        assert!(needs_extension(
+            &[laptop.clone(), external.clone(), vdd],
+            Some(&laptop),
+            &external
+        ));
+    }
+
+    #[test]
     fn gpu_affinity_treats_iddcx_same_adapter_name_as_single_gpu() {
         let target = display(
             r"\\.\DISPLAY2",
@@ -2474,7 +2748,7 @@ mod tests {
         );
         assert_eq!(
             start_request_source_label(OutputMode::MirrorPrimary, &stale_window),
-            "主屏（Windows 主显示器）"
+            "屏幕镜像（默认优先内置屏）"
         );
         assert!(
             start_request_source_label(OutputMode::Window, &stale_window)

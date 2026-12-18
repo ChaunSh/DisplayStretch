@@ -113,8 +113,35 @@ pub(crate) fn selected_display<'a>(
     settings: &AppSettings,
     snapshot: &'a EngineSnapshot,
 ) -> Option<&'a DisplayInfo> {
-    let key = settings.target.as_ref()?;
-    snapshot.displays.iter().find(|display| &display.key == key)
+    if let Some(key) = snapshot
+        .active_target
+        .as_ref()
+        .filter(|_| snapshot.active_mode.is_some())
+    {
+        return snapshot.displays.iter().find(|d| d.key.same_connector(key));
+    }
+    settings.output_display(&snapshot.displays)
+}
+
+pub(crate) fn source_display<'a>(
+    settings: &AppSettings,
+    snapshot: &'a EngineSnapshot,
+) -> Option<&'a DisplayInfo> {
+    if let Some(ActiveMode::Output(mode)) = snapshot.active_mode {
+        if mode == settings.mode {
+            if let Some(key) = snapshot.active_source.as_ref() {
+                return snapshot.displays.iter().find(|d| &d.key == key);
+            }
+        }
+    }
+    match settings.mode {
+        OutputMode::MirrorPrimary => settings.mirror_display(&snapshot.displays),
+        OutputMode::Window => None,
+        _ => snapshot
+            .displays
+            .iter()
+            .find(|d| d.is_vdd && d.has_desktop()),
+    }
 }
 
 pub(crate) fn selected_window<'a>(
@@ -178,20 +205,12 @@ pub(crate) fn vdd_block_reason(snapshot: &EngineSnapshot) -> Option<String> {
 
 /// Why no output can be started because of the target selection.
 pub(crate) fn target_error(settings: &AppSettings, snapshot: &EngineSnapshot) -> Option<String> {
-    match &settings.target {
-        None => {
-            Some("尚未选择输出目标。请在“输出控制 → 目标显示器”列表中手动选择一个显示器。".into())
-        }
-        Some(key) => {
-            if snapshot.displays.iter().any(|display| &display.key == key) {
-                None
-            } else {
-                Some(
-                    "已选的输出目标已断开，或不在当前显示拓扑中。请点击“刷新列表”，然后重新选择目标。"
-                        .into(),
-                )
-            }
-        }
+    if selected_display(settings, snapshot).is_some() {
+        None
+    } else if settings.target.is_some() {
+        Some("已选的输出目标已断开，请重新选择输出目标。".into())
+    } else {
+        Some("尚未选择输出目标，请连接外接屏或在右侧选择目标。".into())
     }
 }
 
@@ -221,16 +240,24 @@ pub(crate) fn mode_problem(
     snapshot: &EngineSnapshot,
 ) -> Option<String> {
     match mode {
-        OutputMode::MirrorPrimary => None,
+        OutputMode::MirrorPrimary => match settings.mirror_display(&snapshot.displays) {
+            None => Some("未找到信号源，请重新选择屏幕。".into()),
+            Some(d)
+                if selected_display(settings, snapshot)
+                    .is_some_and(|t| d.key.same_connector(&t.key)) =>
+            {
+                Some("信号源和输出目标不能是同一块屏幕。".into())
+            }
+            _ => None,
+        },
         OutputMode::Window => match &settings.source {
-            SourceChoice::PrimaryMonitor => Some(
-                "模式 A2 需要先选择一个捕获窗口。请在“输出控制 → 捕获源”的窗口列表中点选目标窗口。"
-                    .into(),
-            ),
+            SourceChoice::PrimaryMonitor => {
+                Some("A2 需要先选择一个捕获窗口，请展开左侧“信号源”下拉框。".into())
+            }
             SourceChoice::Window { hwnd, title } => {
                 if let Some(window) = snapshot.windows.iter().find(|window| window.hwnd == *hwnd) {
                     if window.title.trim() != title.trim() {
-                        Some("窗口标题已更改，请在捕获源列表中重新选择窗口。".into())
+                        Some("窗口标题已更改，请在左侧“信号源”下拉框中重新选择。".into())
                     } else if window.minimized {
                         Some(format!(
                             "所选捕获窗口“{}”已最小化。请先还原该窗口，再开始输出。",
@@ -299,7 +326,7 @@ pub(crate) struct StartCheck {
     pub(crate) guidance: Option<String>,
 }
 
-/// Full validation for starting `mode`. Never auto-selects a target.
+/// Validate the resolved routing, including a uniquely identified external target.
 pub(crate) fn check_start(
     settings: &AppSettings,
     snapshot: &EngineSnapshot,
@@ -318,13 +345,9 @@ pub(crate) fn check_start(
         .iter()
         .any(DisplayInfo::is_external_physical);
     let guidance = if snapshot.displays.is_empty() {
-        Some("尚未获取到显示器列表。请点击“刷新列表”，让引擎重新枚举显示器。".to_string())
+        Some("尚未获取到显示器列表，请点击“刷新设备”。".to_string())
     } else if !has_external_physical {
-        Some(
-            "未检测到外接物理显示器。请确认 LED 目标屏已连接并在 Windows 中设为“扩展”显示器。\
-             如仍要输出到主屏、内置屏或虚拟屏，请选择目标并在启动时仔细确认风险。"
-                .to_string(),
-        )
+        Some("未检测到外接物理显示器。连接后可刷新设备，开始输出时会自动检查扩展模式。".to_string())
     } else {
         None
     };
@@ -384,10 +407,7 @@ pub(crate) fn source_aspect(settings: &AppSettings, snapshot: &EngineSnapshot) -
         }
     }
     match settings.mode {
-        OutputMode::MirrorPrimary => snapshot
-            .displays
-            .iter()
-            .find(|display| display.is_primary)
+        OutputMode::MirrorPrimary => source_display(settings, snapshot)
             .and_then(|display| ratio(display.width, display.height))
             .unwrap_or(SIXTEEN_NINE),
         OutputMode::Window => selected_window(settings, snapshot)
@@ -409,7 +429,15 @@ pub(crate) fn fill_canvas(settings: &AppSettings) -> bool {
 /// Human-readable capture source for the current mode and settings.
 pub(crate) fn source_text(settings: &AppSettings, snapshot: &EngineSnapshot) -> String {
     match settings.mode {
-        OutputMode::MirrorPrimary => "主屏（Windows 主显示器）".into(),
+        OutputMode::MirrorPrimary => source_display(settings, snapshot)
+            .map(|d| {
+                if d.friendly_name == d.key.gdi_device || d.friendly_name.is_empty() {
+                    d.device_kind.label().to_string()
+                } else {
+                    format!("{} · {}", d.device_kind.label(), d.short_name())
+                }
+            })
+            .unwrap_or_else(|| "未找到信号源".into()),
         OutputMode::Window => match &settings.source {
             SourceChoice::PrimaryMonitor => "未选择捕获窗口".into(),
             SourceChoice::Window { hwnd, title } => {
@@ -464,7 +492,7 @@ pub(crate) fn source_text(settings: &AppSettings, snapshot: &EngineSnapshot) -> 
 /// "捕获源 → 目标屏" shown in the top status strip.
 pub(crate) fn mapping_text(settings: &AppSettings, snapshot: &EngineSnapshot) -> String {
     let target = match (&settings.target, selected_display(settings, snapshot)) {
-        (Some(_), Some(display)) => display.short_name().chars().take(40).collect(),
+        (_, Some(display)) => display.short_name().chars().take(40).collect(),
         (Some(_), None) => "目标屏已断开".to_string(),
         (None, _) => "未选择目标屏".to_string(),
     };
@@ -532,16 +560,69 @@ mod tests {
     }
 
     #[test]
-    fn no_target_is_never_auto_selected_and_blocks_start() {
+    fn unique_external_is_automatic_but_multiple_targets_need_a_choice() {
+        let settings = AppSettings::default();
+        let mut snapshot = ready_snapshot();
+        snapshot.displays[0].is_primary = false;
+        snapshot.displays[1].is_primary = true;
+        snapshot.displays[0].height = 1200;
+        assert_eq!(
+            source_display(&settings, &snapshot),
+            Some(&snapshot.displays[0])
+        );
+        assert_eq!(source_aspect(&settings, &snapshot), 1.6);
+        assert_eq!(
+            selected_display(&settings, &snapshot),
+            Some(&snapshot.displays[1])
+        );
+        let check = check_start(&settings, &snapshot, settings.mode);
+        assert!(check.errors.is_empty());
+        assert!(check.confirm_reason.unwrap().contains("主屏"));
+        snapshot
+            .displays
+            .push(display("other", 3, DeviceKind::External, false));
+        assert!(target_error(&settings, &snapshot).is_some());
+    }
+
+    #[test]
+    fn auto_detects_inactive_laptop_and_rebinds_manual_selection_after_extend() {
         let mut settings = AppSettings::default();
-        settings.target = None;
-        let snapshot = ready_snapshot();
-        for mode in OutputMode::ALL {
-            let check = check_start(&settings, &snapshot, mode);
-            assert!(check.target.is_none());
-            assert!(!check.errors.is_empty(), "mode {mode:?} must be blocked");
-            assert!(check.errors.iter().any(|e| e.contains("尚未选择输出目标")));
-        }
+        let mut snapshot = ready_snapshot();
+        snapshot.displays[1].is_primary = true;
+        snapshot.displays[0].width = 0;
+        snapshot.displays[0].is_primary = false;
+        assert!(!source_display(&settings, &snapshot).unwrap().has_desktop());
+        settings.mirror_source = Some(snapshot.displays[1].key.clone());
+        settings.target = Some(snapshot.displays[0].key.clone());
+        snapshot.displays[0].key.gdi_device = "new-name".into();
+        snapshot.displays[0].width = 1600;
+        assert_eq!(
+            selected_display(&settings, &snapshot),
+            Some(&snapshot.displays[0])
+        );
+        assert_eq!(
+            source_display(&settings, &snapshot),
+            Some(&snapshot.displays[1])
+        );
+        snapshot.displays.pop();
+        assert!(mode_problem(settings.mode, &settings, &snapshot).is_some());
+    }
+
+    #[test]
+    fn desktop_prefers_physical_primary_and_excludes_it_from_auto_target() {
+        let settings = AppSettings::default();
+        let mut snapshot = ready_snapshot();
+        snapshot.displays[0].device_kind = DeviceKind::External;
+        assert_eq!(
+            source_display(&settings, &snapshot),
+            Some(&snapshot.displays[0])
+        );
+        assert_eq!(
+            selected_display(&settings, &snapshot),
+            Some(&snapshot.displays[1])
+        );
+        snapshot.displays.pop();
+        assert!(target_error(&settings, &snapshot).is_some());
     }
 
     #[test]
@@ -562,7 +643,7 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.target = Some(snapshot.displays[0].key.clone());
         let check = check_start(&settings, &snapshot, OutputMode::MirrorPrimary);
-        assert!(check.errors.is_empty());
+        assert!(check.errors.iter().any(|e| e.contains("同一块屏幕")));
         assert!(check.confirm_reason.as_deref().unwrap().contains("主屏"));
 
         let mut virtual_snapshot = ready_snapshot();
@@ -685,7 +766,7 @@ mod tests {
     fn calibration_checks_only_the_target_and_confirmation() {
         let mut settings = AppSettings::default();
         let snapshot = ready_snapshot();
-        assert!(check_calibration(&settings, &snapshot).is_err());
+        assert_eq!(check_calibration(&settings, &snapshot), Ok(None));
         settings.target = Some(snapshot.displays[1].key.clone());
         assert_eq!(check_calibration(&settings, &snapshot), Ok(None));
         settings.target = Some(snapshot.displays[0].key.clone());
@@ -703,6 +784,7 @@ mod tests {
         snapshot.vdd.pipe_reachable = false;
         assert!(check_switch(OutputMode::VirtualWide, &settings, &snapshot).is_err());
         settings.target = None;
+        snapshot.displays.pop();
         assert!(check_switch(OutputMode::MirrorPrimary, &settings, &snapshot).is_err());
     }
 
@@ -768,7 +850,7 @@ mod tests {
         settings.target = Some(key("\\\\.\\DISPLAY2", 2));
         settings.calibration.reference_aspect = 0.5;
         let text = mapping_text(&settings, &snapshot);
-        assert!(text.contains("主屏（Windows 主显示器） → "), "{text}");
+        assert!(text.contains("内置屏 · Display "), "{text}");
         assert!(text.contains("Display \\\\.\\DISPLAY2"), "{text}");
         settings.mode = OutputMode::VirtualWide;
         // 32:9 physical -> 3840x1080 virtual canvas

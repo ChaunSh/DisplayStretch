@@ -306,8 +306,13 @@ fn engine_a1_then_main_thread_wgc_survives_mta_lifecycle() {
 
     runtime::init_process_dpi_awareness();
     let (target, options) = first_display_and_options();
+    let source = display_topo::enumerate_displays()
+        .into_iter()
+        .find(|d| d.key != target.key && !d.is_vdd)
+        .expect("A1 requires two independent monitors");
     let settings = AppSettings {
         target: Some(target.key.clone()),
+        mirror_source: Some(source.key.clone()),
         mode: OutputMode::MirrorPrimary,
         ..Default::default()
     };
@@ -341,6 +346,9 @@ fn engine_a1_then_main_thread_wgc_survives_mta_lifecycle() {
         running.active_mode,
         Some(ActiveMode::Output(OutputMode::MirrorPrimary))
     );
+    assert_eq!(running.active_source, Some(source.key));
+    assert_eq!(running.active_target, Some(target.key));
+    assert!(!running.extended_by_app);
     std::thread::sleep(Duration::from_millis(400));
 
     tx.send(EngineCommand::Emergency).expect("send Emergency");

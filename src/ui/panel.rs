@@ -48,7 +48,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use super::{UiState, theme, view};
+use super::{UiState, live, theme, view};
+use crate::model::{DeviceKind, DisplayInfo, EnginePhase, MonitorKey};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+};
 
 pub(crate) const TIMER_PANEL: usize = 1;
 const PANEL_CLASS_NAME: PCWSTR = w!("DisplayStretchPanelWindow");
@@ -57,6 +61,57 @@ const MIN_CLIENT_WIDTH: f32 = 780.0;
 const MIN_CLIENT_HEIGHT: f32 = 560.0;
 
 static PANEL_CLASS: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+
+pub(super) fn uncovered_desktop(
+    displays: &[DisplayInfo],
+    key: &MonitorKey,
+) -> Option<(DisplayInfo, DisplayInfo)> {
+    let target = displays.iter().find(|d| d.key.same_connector(key))?;
+    let safe = displays
+        .iter()
+        .filter(|d| {
+            d.has_desktop()
+                && !d.key.same_connector(key)
+                && !d.is_vdd
+                && d.device_kind != DeviceKind::Virtual
+        })
+        .max_by_key(|d| (d.device_kind == DeviceKind::Internal, d.is_primary))?;
+    Some((target.clone(), safe.clone()))
+}
+
+pub(super) fn keep_controls_visible(hwnd: HWND, target: &DisplayInfo, desktop: &DisplayInfo) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, IsIconic, IsZoomed, SW_RESTORE, ShowWindow,
+    };
+    let mut rect = RECT::default();
+    unsafe {
+        if IsIconic(hwnd).as_bool() || GetWindowRect(hwnd, &mut rect).is_err() {
+            return;
+        }
+        let center_x = rect.left + (rect.right - rect.left) / 2;
+        let center_y = rect.top + (rect.bottom - rect.top) / 2;
+        if !(target.x..target.x + target.width as i32).contains(&center_x)
+            || !(target.y..target.y + target.height as i32).contains(&center_y)
+        {
+            return;
+        }
+        if IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = GetWindowRect(hwnd, &mut rect);
+        }
+        let w = (rect.right - rect.left).min(desktop.width as i32);
+        let h = (rect.bottom - rect.top).min((desktop.height as i32 - 64).max(1));
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            desktop.x + (desktop.width as i32 - w) / 2,
+            desktop.y + (desktop.height as i32 - h) / 2,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
 
 fn register_panel_class() -> std::result::Result<(), String> {
     let module = unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
@@ -137,6 +192,8 @@ pub(crate) struct PanelState {
     render_target: Option<ID3D11RenderTargetView>,
     egui_ctx: egui::Context,
     renderer: egui_directx11::Renderer,
+    previews: live::Previews,
+    excluded: bool,
     started: Instant,
     dpi_scale: f32,
     width: u32,
@@ -249,6 +306,8 @@ impl PanelState {
             render_target: Some(render_target),
             egui_ctx,
             renderer,
+            previews: live::Previews::default(),
+            excluded: false,
             started: Instant::now(),
             dpi_scale: dpi / 96.0,
             width,
@@ -541,6 +600,7 @@ impl PanelState {
 
     pub(crate) fn render(&mut self, state: &mut UiState) -> Result<()> {
         if self.width == 0 || self.height == 0 {
+            self.previews.stop(&mut self.renderer);
             return Ok(());
         }
         self.resize_swap_chain()?;
@@ -551,6 +611,32 @@ impl PanelState {
         // Resolve the theme each frame so follow-system reacts to Windows
         // setting changes. Palette visuals for both themes were installed once.
         let settings = state.settings();
+        let snapshot = state.snapshot();
+        let live = state.ui.page == view::Page::Output
+            && !settings.preview_paused
+            && !matches!(
+                snapshot.phase,
+                EnginePhase::Starting | EnginePhase::Stopping | EnginePhase::Calibrating
+            );
+        // Excluding just our panel removes recursive mirrors on either desktop.
+        let exclude = live || snapshot.phase.is_active();
+        if self.excluded != exclude {
+            let affinity = if exclude {
+                WDA_EXCLUDEFROMCAPTURE
+            } else {
+                WDA_NONE
+            };
+            if let Err(error) = unsafe { SetWindowDisplayAffinity(self.hwnd, affinity) } {
+                log::warn!("无法更改控制面板捕获排除状态：{error}");
+            }
+            self.excluded = exclude;
+        }
+        if live {
+            self.previews
+                .update(&self.device, &mut self.renderer, &settings, &snapshot);
+        } else {
+            self.previews.stop(&mut self.renderer);
+        }
         let dark = match settings.theme {
             crate::model::ThemePreference::Light => false,
             crate::model::ThemePreference::Dark => true,
@@ -608,7 +694,7 @@ impl PanelState {
             viewport.native_pixels_per_point = Some(self.dpi_scale);
         }
         let output = self.egui_ctx.run_ui(raw_input, |ui| {
-            view::show(ui, state);
+            view::show(ui, state, &self.previews, &settings, &snapshot);
         });
         let (renderer_output, _platform_output, _viewport_output) =
             egui_directx11::split_output(output);
@@ -636,6 +722,7 @@ impl PanelState {
                     renderer_output,
                 )
                 .context("egui-directx11 render")?;
+            self.context.PSSetShaderResources(0, Some(&[None]));
         }
         let present = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };
         if present.is_err() {
@@ -647,6 +734,7 @@ impl PanelState {
 
 impl Drop for PanelState {
     fn drop(&mut self) {
+        self.previews.stop(&mut self.renderer);
         self.render_target = None;
         unsafe {
             self.context.ClearState();
@@ -703,6 +791,143 @@ fn create_render_target(
     unsafe { device.CreateRenderTargetView(&back_buffer, None, Some(&mut view)) }
         .context("CreateRenderTargetView(ui)")?;
     view.ok_or_else(|| anyhow!("控制面板渲染目标视图为空"))
+}
+
+#[test]
+fn panel_prefers_an_internal_desktop_over_an_active_virtual_one() {
+    fn screen(id: u32, device_kind: DeviceKind) -> DisplayInfo {
+        DisplayInfo {
+            key: MonitorKey {
+                adapter_luid: 11,
+                target_id: id,
+                gdi_device: id.to_string(),
+            },
+            width: 1920,
+            height: 1080,
+            device_kind,
+            ..Default::default()
+        }
+    }
+    let monitors = [
+        screen(1, DeviceKind::External),
+        screen(2, DeviceKind::Virtual),
+        screen(3, DeviceKind::Internal),
+    ];
+    let target = &monitors[0].key;
+    assert!(uncovered_desktop(&monitors[..2], target).is_none());
+    assert_eq!(uncovered_desktop(&monitors, target).unwrap().1, monitors[2]);
+}
+
+#[test]
+#[ignore = "requires two independent physical desktops and Windows Graphics Capture"]
+fn live_previews_receive_both_desktops_and_release_frames() {
+    use crate::model::{AppSettings, EngineSnapshot};
+    use crate::platform::{display_topo, runtime};
+    use std::time::Duration;
+    runtime::init_process_dpi_awareness();
+    let settings = AppSettings::default();
+    let snapshot = EngineSnapshot {
+        displays: display_topo::connected_displays(),
+        ..Default::default()
+    };
+    let src = settings.mirror_display(&snapshot.displays).unwrap();
+    let dst = settings.output_display(&snapshot.displays).unwrap();
+    assert!(src.has_desktop() && dst.has_desktop());
+    assert_ne!(src.key, dst.key);
+    let (device, context) = create_ui_device().unwrap();
+    let mut renderer = egui_directx11::Renderer::new(&device).unwrap();
+    // Exercise the actual egui shader and SRV lifetime on an offscreen
+    // target. Never read back or store the desktop's pixels.
+    use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC};
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 640,
+        Height: 180,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        MipLevels: 1,
+        ArraySize: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    let mut texture: Option<ID3D11Texture2D> = None;
+    let mut target: Option<ID3D11RenderTargetView> = None;
+    unsafe {
+        device
+            .CreateTexture2D(&desc, None, Some(&mut texture))
+            .unwrap();
+        device
+            .CreateRenderTargetView(texture.as_ref().unwrap(), None, Some(&mut target))
+            .unwrap();
+    }
+    let ctx = egui::Context::default();
+    let target = target.unwrap();
+    let mut previews = live::Previews::default();
+    for _ in 0..2 {
+        let start = Instant::now();
+        let mut texture_ids = std::collections::HashSet::new();
+        while start.elapsed() < Duration::from_secs(5) {
+            previews.update(&device, &mut renderer, &settings, &snapshot);
+            if previews.0.iter().all(|f| f.image().is_some()) {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(640., 180.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        for (i, feed) in previews.0.iter().enumerate() {
+                            let (id, _) = feed.image().unwrap();
+                            texture_ids.insert(id);
+                            let dst = egui::Rect::from_min_size(
+                                egui::pos2(i as f32 * 320., 0.),
+                                egui::vec2(320., 180.),
+                            );
+                            ui.painter().image(
+                                id,
+                                dst,
+                                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                    },
+                );
+                renderer
+                    .render(
+                        &context,
+                        &target,
+                        &ctx,
+                        egui_directx11::split_output(output).0,
+                    )
+                    .unwrap();
+                unsafe {
+                    context.PSSetShaderResources(0, Some(&[None]));
+                }
+                if texture_ids.len() > 2 && start.elapsed() > Duration::from_millis(500) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for (feed, expected) in previews.0.iter().zip([src, dst]) {
+            assert_eq!(feed.error(), None);
+            let (_, size) = feed.image().expect("expected a live WGC texture");
+            assert_eq!(size, (expected.width, expected.height));
+            println!(
+                "{} {}: {size:?}",
+                expected.device_kind.label(),
+                expected.short_name()
+            );
+        }
+        println!("Rendered {} distinct frame textures", texture_ids.len());
+        assert!(texture_ids.len() > 2, "neither feed updated");
+        previews.stop(&mut renderer);
+        assert!(previews.0.iter().all(|f| f.image().is_none()));
+    }
 }
 
 fn egui_key_from_vk(vk: u32) -> Option<egui::Key> {

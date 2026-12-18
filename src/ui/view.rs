@@ -5,7 +5,7 @@ use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui};
 
 use super::logic::{self, CalParam};
 use super::theme::{self, Palette};
-use super::{ConfirmAction, ToastKind, UiState, log_level_label, preview};
+use super::{ToastKind, UiState, log_level_label, preview};
 use crate::calibration::{
     A3_PRESETS, MAX_MARGIN, MAX_REFERENCE_ASPECT, MIN_REFERENCE_ASPECT, mode_b_rounding_residual,
     validate_quad,
@@ -35,13 +35,17 @@ impl Page {
     ];
 }
 
-pub(crate) fn show(ui: &mut Ui, state: &mut UiState) {
-    let snapshot = state.snapshot();
-    let settings = state.settings();
+pub(super) fn show(
+    ui: &mut Ui,
+    state: &mut UiState,
+    feeds: &super::live::Previews,
+    settings: &crate::model::AppSettings,
+    snapshot: &crate::model::EngineSnapshot,
+) {
     let pal = Palette::for_dark(ui.visuals().dark_mode);
     ui.painter().rect_filled(ui.max_rect(), 0.0, pal.window_bg);
-    handle_calibration_keys(ui.ctx(), state, &snapshot);
-    let calibrating = logic::calibration_active(&snapshot);
+    handle_calibration_keys(ui.ctx(), state, snapshot);
+    let calibrating = logic::calibration_active(snapshot);
     if calibrating && !state.ui.was_calibrating {
         state.ui.page = Page::Geometry;
     }
@@ -122,7 +126,7 @@ pub(crate) fn show(ui: &mut Ui, state: &mut UiState) {
                 let (label, color) = phase_style(snapshot.phase, &pal);
                 pill(ui, label, color, &pal);
                 let available = (ui.available_width() - 236.).max(40.);
-                let mapping = logic::mapping_text(&settings, &snapshot);
+                let mapping = logic::mapping_text(settings, snapshot);
                 ui.add_sized(
                     [available, 36.],
                     egui::Label::new(RichText::new(&mapping).size(13.).color(pal.text_secondary))
@@ -158,7 +162,21 @@ pub(crate) fn show(ui: &mut Ui, state: &mut UiState) {
                             state.request_start(settings.mode);
                         }
                     }
-                    if !calibrating
+                    if state.ui.page == Page::Output && !calibrating {
+                        let label = if settings.preview_paused {
+                            "恢复预览"
+                        } else {
+                            "暂停预览"
+                        };
+                        if ui
+                            .add(egui::Button::new(label).min_size(egui::vec2(100., 38.)))
+                            .on_hover_text("只控制首页的两路实时预览，不影响正式输出")
+                            .clicked()
+                        {
+                            state.write_settings(|s| s.preview_paused = !settings.preview_paused);
+                        }
+                    } else if !calibrating
+                        && state.ui.page == Page::Geometry
                         && ui
                             .add(egui::Button::new("进入校准").min_size(egui::vec2(100., 38.)))
                             .clicked()
@@ -224,16 +242,15 @@ pub(crate) fn show(ui: &mut Ui, state: &mut UiState) {
                 .inner_margin(Margin::symmetric(20, 14))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    notices(ui, state, &pal, &snapshot);
+                    notices(ui, state, &pal, snapshot);
                     match page {
-                        Page::Output | Page::Geometry => {
+                        Page::Output => {
+                            output_control_section(ui, state, &pal, settings, snapshot, feeds)
+                        }
+                        Page::Geometry => {
                             let width = ui.available_width();
                             let controls = |ui: &mut Ui, state: &mut UiState| {
-                                if page == Page::Output {
-                                    output_control_section(ui, state, &pal, &settings, &snapshot);
-                                } else {
-                                    calibration_section(ui, state, &pal, &settings, &snapshot);
-                                }
+                                calibration_section(ui, state, &pal, settings, snapshot);
                             };
                             if width >= 860. {
                                 let side = (width * 0.37).clamp(314., 490.);
@@ -250,23 +267,23 @@ pub(crate) fn show(ui: &mut Ui, state: &mut UiState) {
                                     ui.vertical(|ui| {
                                         ui.set_width(side);
                                         ui.spacing_mut().item_spacing.x = 8.;
-                                        preview::panel(ui, state, &pal, &snapshot);
+                                        preview::panel(ui, state, &pal, snapshot);
                                     });
                                 });
                             } else {
                                 controls(ui, state);
                                 ui.add_space(6.);
-                                preview::panel(ui, state, &pal, &snapshot);
+                                preview::panel(ui, state, &pal, snapshot);
                             }
                         }
-                        Page::Profiles => profiles_section(ui, state, &pal, &settings, &snapshot),
-                        Page::Settings => advanced_section(ui, state, &pal, &settings, &snapshot),
-                        Page::Logs => log_section(ui, &pal, &snapshot),
+                        Page::Profiles => profiles_section(ui, state, &pal, settings, snapshot),
+                        Page::Settings => advanced_section(ui, state, &pal, settings, snapshot),
+                        Page::Logs => log_section(ui, &pal, snapshot),
                     }
                 });
         });
     if state.ui.show_perf_overlay && snapshot.phase.is_active() {
-        perf_overlay(ui, &pal, &snapshot);
+        perf_overlay(ui, &pal, snapshot);
     }
     toast_and_modal(ui, state, &pal);
 }
@@ -298,6 +315,9 @@ fn notices(
     pal: &Palette,
     snapshot: &crate::model::EngineSnapshot,
 ) {
+    if let Some(message) = &snapshot.desktop_notice {
+        ui.colored_label(pal.warning, message);
+    }
     if snapshot.phase == EnginePhase::Error {
         card_with_fill(ui, pal, pal.danger_soft, |ui| {
             ui.colored_label(
@@ -321,7 +341,10 @@ fn notices(
                 ui.colored_label(pal.warning, format!("HDR 回退 SDR：{reason}"));
             }
         }
-        if !snapshot.status_detail.is_empty() && !logic::calibration_active(snapshot) {
+        if !snapshot.status_detail.is_empty()
+            && !logic::calibration_active(snapshot)
+            && (state.ui.page != Page::Output || snapshot.phase == EnginePhase::Starting)
+        {
             muted(ui, pal, &snapshot.status_detail);
         }
     }
@@ -443,30 +466,75 @@ fn output_control_section(
     pal: &Palette,
     settings: &crate::model::AppSettings,
     snapshot: &crate::model::EngineSnapshot,
+    previews: &super::live::Previews,
 ) {
     let active = snapshot.phase.is_active();
+    let source = logic::source_display(settings, snapshot);
+    let target = logic::selected_display(settings, snapshot);
+    let gap = 24.;
+    let width = ((ui.available_width() - gap) * 0.5).floor();
+    let height =
+        ((width - 30.) * 9. / 16.).min((ui.ctx().content_rect().height() - 504.).max(178.));
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (index, screen) in [source, target].into_iter().enumerate() {
+            let input = index == 0;
+            let slot = PreviewCard {
+                input,
+                screen,
+                settings,
+                snapshot,
+                feed: &previews.0[index],
+            };
+            let rect = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(width, 0.),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        egui::Frame::new()
+                            .fill(pal.card)
+                            .stroke(Stroke::new(1., pal.border))
+                            .corner_radius(12.)
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_width(width - 30.);
+                                slot.draw(ui, state, pal, height);
+                            });
+                    },
+                )
+                .response
+                .rect;
+            if input {
+                let c = rect.right_center() + egui::vec2(gap / 2., 0.);
+                ui.painter().arrow(
+                    c - egui::vec2(7., 0.),
+                    egui::vec2(14., 0.),
+                    Stroke::new(1.8, pal.accent),
+                );
+            }
+        }
+    });
+    ui.add_space(6.);
     card(ui, pal, |ui| {
         ui.set_width(ui.available_width());
-        section_title(ui, pal, "捕获源");
-        ui.add_space(3.);
-        let columns = if ui.available_width() >= 500. { 4 } else { 2 };
-        let w = ((ui.available_width() + 8.) / columns as f32).floor() - 8.;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().button_padding.x = 6.;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("捕获模式").strong());
+            ui.add_space(10.);
+            let w = ((ui.available_width() - 24.) / 4.).floor();
+            ui.spacing_mut().button_padding.x = 4.;
             for (mode, label) in OutputMode::ALL.into_iter().zip([
-                "A1  主屏镜像",
+                "A1  屏幕镜像",
                 "A2  指定窗口",
                 "A3  标准虚拟屏",
                 "B  宽幅虚拟屏",
             ]) {
                 let problem = logic::mode_problem(mode, settings, snapshot);
                 let selected = settings.mode == mode;
-                let enabled = !matches!(
-                    snapshot.phase,
-                    EnginePhase::Starting | EnginePhase::Stopping
-                ) && (selected
-                    || problem.is_none()
-                    || (mode == OutputMode::Window && snapshot.phase != EnginePhase::Running));
+                let enabled =
+                    !matches!(
+                        snapshot.phase,
+                        EnginePhase::Starting | EnginePhase::Stopping | EnginePhase::Calibrating
+                    ) && (selected || problem.is_none() || (!active && !mode.needs_vdd()));
                 let response = ui.add_enabled(enabled, choice_button(pal, label, selected, w));
                 if response.clicked() && !selected {
                     state.handle_mode_click(mode);
@@ -477,226 +545,353 @@ fn output_control_section(
             }
         });
         ui.add_space(3.);
-        if let Some(problem) = logic::mode_problem(settings.mode, settings, snapshot) {
-            ui.colored_label(pal.warning, problem);
-        }
-        match settings.mode {
-            OutputMode::MirrorPrimary => {
-                if let Some(primary) = snapshot.displays.iter().find(|d| d.is_primary) {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}    ·    {}",
-                            primary.short_name(),
-                            primary.size_text()
-                        ))
-                        .color(pal.text_secondary),
-                    );
-                }
-                muted(ui, pal, "保持主屏画面比例，未覆盖的区域自动留黑。");
-            }
-            OutputMode::Window => {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("刷新窗口列表").clicked() {
-                        state.send_command(crate::model::EngineCommand::RefreshDisplays);
-                    }
-                    if active {
-                        muted(ui, pal, "停止输出后可重新选择窗口。");
-                    }
-                });
-                let selected_hwnd = settings.source.window().map(|(hwnd, _)| hwnd);
-                egui::ScrollArea::vertical()
-                    .id_salt("source_windows")
-                    .max_height(154.)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for window in &snapshot.windows {
-                            let selected = selected_hwnd == Some(window.hwnd);
-                            let response = ui.add_enabled(
-                                !active,
-                                egui::Button::new(window.label())
-                                    .truncate()
-                                    .selected(selected),
-                            );
-                            if response.clicked() {
-                                state.write_settings(|s| {
-                                    s.source = SourceChoice::Window {
-                                        hwnd: window.hwnd,
-                                        title: window.title.clone(),
-                                    }
-                                });
-                            }
-                        }
-                    });
-                if snapshot.windows.is_empty() {
-                    muted(ui, pal, "请打开要捕获的窗口，然后刷新列表。");
-                }
-                muted(ui, pal, "请保持源窗口可见。受保护的内容可能显示为黑屏。");
-            }
-            _ => {
-                ui.label(logic::source_text(settings, snapshot));
-                muted(ui, pal, settings.mode.help());
-            }
-        }
-    });
-    ui.add_space(8.);
-    card(ui, pal, |ui| {
-        ui.set_width(ui.available_width());
+        ui.separator();
         ui.horizontal(|ui| {
-            section_title(ui, pal, "目标显示器");
+            if snapshot.extended_by_app {
+                pill(ui, "扩展中", pal.success, pal);
+                muted(ui, pal, "停止输出后恢复原显示模式");
+            } else {
+                pill(ui, "自动扩展", pal.accent, pal);
+                muted(
+                    ui,
+                    pal,
+                    if active {
+                        "已使用独立桌面"
+                    } else {
+                        "开始输出时检查 Windows 显示模式"
+                    },
+                );
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .button("闪现编号")
-                    .on_hover_text("在每台显示器上短暂显示列表编号")
+                    .button("识别屏幕")
+                    .on_hover_text("在每台活动显示器上短暂显示编号")
                     .clicked()
                 {
-                    if let Err(error) = crate::platform::display_topo::flash_monitor_numbers(1800) {
-                        state.set_toast(ToastKind::Error, format!("无法显示编号：{error}"));
+                    if let Err(e) = crate::platform::display_topo::flash_monitor_numbers(1800) {
+                        state.set_toast(ToastKind::Error, format!("无法显示编号：{e}"));
                     }
                 }
-                if ui.button("刷新列表").clicked() {
+                if ui.button("刷新设备").clicked() {
                     state.send_command(crate::model::EngineCommand::RefreshDisplays);
                 }
             });
         });
-        ui.add_space(3.);
-        for (index, display) in snapshot.displays.iter().enumerate() {
-            let selected = settings.target.as_ref() == Some(&display.key);
-            if display_row(ui, pal, index, display, selected, active) && !selected {
-                state.write_settings(|s| s.target = Some(display.key.clone()));
+        if !active {
+            let check = logic::check_start(settings, snapshot, settings.mode);
+            if let Some(message) = check.guidance.or_else(|| check.errors.into_iter().next()) {
+                ui.colored_label(pal.warning, message);
             }
         }
-        let check = logic::check_start(settings, snapshot, settings.mode);
-        if let Some(guidance) = check.guidance {
-            ui.colored_label(pal.warning, guidance);
-        }
-        if active {
-            muted(ui, pal, "停止输出后可更换目标显示器。");
-        } else if settings.target.is_none() {
-            muted(
-                ui,
-                pal,
-                "单击一行选择输出目标。主屏、内置屏和虚拟屏需再次确认。",
-            );
-        } else if let Some(error) = logic::target_error(settings, snapshot) {
-            ui.colored_label(pal.warning, error);
-        } else if let Some(reason) = check.confirm_reason {
-            ui.label(RichText::new(reason).size(13.).color(pal.warning));
-        }
-        if !snapshot.displays.is_empty() {
-            egui::CollapsingHeader::new("显示器详细信息").show(ui,|ui| {
-                for (i,d) in snapshot.displays.iter().enumerate() {
-                    ui.label(format!("#{}   {}  ·  {}  ·  {}  ·  {}",i+1,d.key.gdi_device,d.position_text(),d.output_technology,d.adapter_name));
-                    muted(ui,pal,format!("LUID {}  ·  目标 ID {}  ·  {} bpc  ·  SDR 白电平 {:.0} nits  ·  系统旋转 {}°",d.key.luid_text(),d.key.target_id,d.bits_per_color,d.sdr_white_nits,d.rotation_deg));
-                }
-            });
+    });
+    egui::CollapsingHeader::new("显示器详细信息").show(ui,|ui| {
+        for d in &snapshot.displays {
+            ui.label(format!("{}   ·   {}   ·   {}   ·   {}",screen_label(d,snapshot),d.key.gdi_device,d.output_technology,d.adapter_name));
+            if d.has_desktop() {
+                muted(ui,pal,format!("{}   ·   LUID {}   ·   目标 ID {}   ·   {} bpc   ·   SDR 白电平 {:.0} nits   ·   系统旋转 {}°",d.position_text(),d.key.luid_text(),d.key.target_id,d.bits_per_color,d.sdr_white_nits,d.rotation_deg));
+            }
         }
     });
 }
 
-fn display_row(
-    ui: &mut Ui,
-    pal: &Palette,
-    index: usize,
-    d: &DisplayInfo,
-    selected: bool,
-    locked: bool,
-) -> bool {
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 72.),
-        if locked {
-            egui::Sense::hover()
-        } else {
-            egui::Sense::click()
-        },
-    );
-    let focus = !locked && (response.hovered() || response.has_focus());
-    let stroke = if selected || focus {
-        pal.accent
+fn screen_label(d: &DisplayInfo, snapshot: &crate::model::EngineSnapshot) -> String {
+    let number = snapshot
+        .displays
+        .iter()
+        .position(|s| s.key == d.key)
+        .unwrap_or_default()
+        + 1;
+    let kind = if d.is_external_physical() {
+        "外接屏"
     } else {
-        pal.border
+        d.device_kind.label()
     };
+    let name = if d.friendly_name.is_empty() || d.friendly_name == d.key.gdi_device {
+        String::new()
+    } else {
+        format!("  ·  {}", d.short_name())
+    };
+    format!(
+        "屏幕 {number}  ·  {kind}{name}{}",
+        if d.is_primary { "  ·  主屏" } else { "" }
+    )
+}
+
+fn monitor_icon(ui: &mut Ui, color: Color32, input: bool) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(24., 24.), egui::Sense::hover());
     let p = ui.painter();
-    p.rect_filled(
-        rect,
-        8.,
-        if selected {
-            pal.accent_soft
-        } else if focus {
-            pal.hover_bg
-        } else {
-            pal.card
-        },
-    );
-    p.rect_stroke(rect, 8., Stroke::new(1., stroke), egui::StrokeKind::Inside);
-    let c = rect.left_center() + egui::vec2(36., -2.);
-    let ink = if selected {
-        pal.accent
-    } else {
-        pal.text_secondary
-    };
-    let line = Stroke::new(1.6, ink);
+    let c = r.center();
+    let line = Stroke::new(1.6, color);
+    let w = if input { 17. } else { 21. };
     p.rect_stroke(
-        egui::Rect::from_center_size(c, egui::vec2(36., 24.)),
-        4.,
+        egui::Rect::from_center_size(c - egui::vec2(0., 2.), egui::vec2(w, 13.)),
+        2.,
         line,
         egui::StrokeKind::Middle,
     );
-    p.line_segment([c + egui::vec2(-9., 16.), c + egui::vec2(9., 16.)], line);
-    p.text(
-        c,
-        egui::Align2::CENTER_CENTER,
-        index + 1,
-        egui::FontId::proportional(14.),
-        ink,
-    );
-    let title = format!(
-        "{}{}",
-        d.short_name(),
-        if d.is_primary { "    ·    主屏" } else { "" }
-    );
-    let name_box = rect.shrink2(egui::vec2(69., 4.));
-    let text = p.with_clip_rect(name_box.intersect(ui.clip_rect()));
-    text.text(
-        name_box.left_center() - egui::vec2(0., 12.),
-        egui::Align2::LEFT_CENTER,
-        title,
-        egui::FontId::proportional(16.),
-        pal.text,
-    );
-    let color = if d.hdr_enabled {
-        "HDR"
-    } else if d.hdr_supported {
-        "HDR 未开启"
-    } else {
-        "SDR"
-    };
-    text.text(
-        name_box.left_center() + egui::vec2(0., 12.),
-        egui::Align2::LEFT_CENTER,
-        format!(
-            "{}   ·   {}   ·   {color}",
-            d.device_kind.label(),
-            d.size_text()
-        ),
-        egui::FontId::proportional(12.5),
-        pal.text_secondary,
-    );
-    let radio = rect.right_center() - egui::vec2(25., 0.);
-    p.circle_stroke(
-        radio,
-        8.,
-        Stroke::new(1.6, if selected { pal.accent } else { pal.text_muted }),
-    );
-    if selected {
-        p.circle_filled(radio, 4.5, pal.accent);
+    if !input {
+        p.line_segment([c + egui::vec2(0., 5.), c + egui::vec2(0., 8.)], line);
     }
-    let response = response.on_hover_text(d.display_title());
-    if locked {
-        false
-    } else {
-        response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
+    let base = if input { 11. } else { 6. };
+    p.line_segment([c + egui::vec2(-base, 8.), c + egui::vec2(base, 8.)], line);
+}
+
+struct PreviewCard<'a> {
+    input: bool,
+    screen: Option<&'a DisplayInfo>,
+    settings: &'a crate::model::AppSettings,
+    snapshot: &'a crate::model::EngineSnapshot,
+    feed: &'a super::live::Feed,
+}
+
+impl PreviewCard<'_> {
+    fn draw(&self, ui: &mut Ui, state: &mut UiState, pal: &Palette, height: f32) {
+        let Self {
+            input,
+            screen,
+            settings,
+            snapshot,
+            feed,
+        } = *self;
+        let paused = settings.preview_paused;
+        let missing = if paused {
+            "预览已暂停"
+        } else if logic::calibration_active(snapshot) {
+            "校准中，预览已暂停"
+        } else if matches!(
+            snapshot.phase,
+            EnginePhase::Starting | EnginePhase::Stopping
+        ) {
+            "正在切换显示模式"
+        } else if screen.is_some_and(|d| !d.has_desktop()) {
+            "开始输出时启用扩展桌面"
+        } else if input && settings.mode.needs_vdd() && screen.is_none() {
+            "开始输出后显示虚拟屏"
+        } else if input
+            && settings.mode == OutputMode::Window
+            && logic::mode_problem(settings.mode, settings, snapshot).is_some()
+        {
+            "请选择可见的窗口"
+        } else if !input && screen.is_none() {
+            "请连接或选择输出目标"
+        } else if input && screen.is_none() && settings.mode != OutputMode::Window {
+            "请选择可用的信号源"
+        } else if feed.error().is_some() {
+            "预览不可用，正在重试"
+        } else {
+            "正在接收画面…"
+        };
+        let image = feed
+            .image()
+            .filter(|_| !paused && !logic::calibration_active(snapshot));
+
+        ui.spacing_mut().item_spacing.x = 8.;
+        ui.horizontal(|ui| {
+            monitor_icon(ui, pal.accent, input);
+            section_title(ui, pal, if input { "信号源" } else { "输出目标" });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (label, color) = if image.is_some() {
+                    ("实时", pal.success)
+                } else if paused || logic::calibration_active(snapshot) {
+                    ("暂停", pal.text_muted)
+                } else if feed.error().is_some() {
+                    ("重试中", pal.warning)
+                } else {
+                    ("等待信号", pal.text_muted)
+                };
+                ui.label(RichText::new(label).size(13.).color(color));
+                let (r, _) = ui.allocate_exact_size(egui::vec2(9., 10.), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 3.5, color);
+            });
+        });
+        ui.add_space(3.);
+        let (stage, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), height),
+            egui::Sense::hover(),
+        );
+        let p = ui.painter();
+        p.rect_filled(stage, 6., Color32::from_rgb(7, 13, 23));
+        if let Some((id, (w, h))) = image {
+            let size = egui::vec2(w as f32, h as f32);
+            let scale = (stage.width() / size.x).min(stage.height() / size.y);
+            let dest = egui::Rect::from_center_size(stage.center(), size * scale);
+            p.image(
+                id,
+                dest,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                Color32::WHITE,
+            );
+        } else {
+            p.text(
+                stage.center(),
+                egui::Align2::CENTER_CENTER,
+                missing,
+                egui::FontId::proportional(14.),
+                Color32::from_rgb(172, 191, 215),
+            );
+        }
+        if let Some(error) = feed.error() {
+            response.on_hover_text(error);
+        }
+        ui.add_space(4.);
+
+        self.selector(ui, state);
+        let meta = match screen {
+            Some(d) if d.has_desktop() => format!(
+                "{}    ·    {}    ·    {}",
+                d.size_text(),
+                match d.output_technology.as_str() {
+                    "DisplayPort (embedded)" => "eDP",
+                    other => other,
+                },
+                if d.hdr_enabled { "HDR" } else { "SDR" }
+            ),
+            Some(_) => "已连接，等待独立桌面".into(),
+            None if input && settings.mode == OutputMode::Window => image
+                .map(|(_, (w, h))| format!("{w} × {h}    ·    窗口捕获"))
+                .unwrap_or_else(|| "请保持源窗口可见".into()),
+            None if input && settings.mode.needs_vdd() => "虚拟扩展桌面".into(),
+            None => "等待连接".into(),
+        };
+        ui.add(
+            egui::Label::new(RichText::new(&meta).size(12.5).color(pal.text_secondary)).truncate(),
+        )
+        .on_hover_text(meta);
+    }
+
+    fn selector(&self, ui: &mut Ui, state: &mut UiState) {
+        let Self {
+            input,
+            screen,
+            settings,
+            snapshot,
+            ..
+        } = *self;
+        let desc = if input && settings.mode != OutputMode::MirrorPrimary {
+            logic::source_text(settings, snapshot)
+        } else {
+            let automatic = if input {
+                settings.mirror_source.is_none()
+            } else {
+                settings.target.is_none()
+            };
+            screen
+                .map(|d| {
+                    format!(
+                        "{}{}",
+                        if automatic { "自动  ·  " } else { "" },
+                        screen_label(d, snapshot)
+                    )
+                })
+                .unwrap_or_else(|| {
+                    if input {
+                        "选择信号源".into()
+                    } else {
+                        "选择输出目标".into()
+                    }
+                })
+        };
+
+        ui.add_enabled_ui(
+            !snapshot.phase.is_active() && !(input && settings.mode.needs_vdd()),
+            |ui| {
+                ui.spacing_mut().interact_size.y = 32.;
+                let w = ui.available_width();
+                egui::ComboBox::from_id_salt(("routing", input))
+                    .width(w)
+                    .selected_text(RichText::new(&desc).strong())
+                    .truncate()
+                    .height(280.)
+                    .show_ui(ui, |ui| {
+                        ui.set_width((w - 16.).max(160.));
+                        if input && settings.mode == OutputMode::Window {
+                            self.windows(ui, state);
+                        } else {
+                            self.displays(ui, state);
+                        }
+                    })
+                    .response
+                    .on_hover_text(&desc);
+            },
+        );
+    }
+
+    fn windows(&self, ui: &mut Ui, state: &mut UiState) {
+        let Self {
+            settings, snapshot, ..
+        } = *self;
+        if ui.button("刷新窗口列表").clicked() {
+            state.send_command(crate::model::EngineCommand::RefreshDisplays);
+        }
+        for window in &snapshot.windows {
+            let selected = settings
+                .source
+                .window()
+                .is_some_and(|(hwnd, _)| hwnd == window.hwnd);
+            if ui
+                .add_enabled(
+                    !window.minimized,
+                    egui::Button::selectable(selected, window.label()).truncate(),
+                )
+                .clicked()
+            {
+                state.write_settings(|s| {
+                    s.source = SourceChoice::Window {
+                        hwnd: window.hwnd,
+                        title: window.title.clone(),
+                    }
+                });
+            }
+        }
+    }
+
+    fn displays(&self, ui: &mut Ui, state: &mut UiState) {
+        let Self {
+            input,
+            settings,
+            snapshot,
+            ..
+        } = *self;
+        let key = if input {
+            &settings.mirror_source
+        } else {
+            &settings.target
+        };
+        let automatic = if input {
+            "自动选择 · 优先内置屏"
+        } else {
+            "自动选择 · 唯一外接屏"
+        };
+        if ui.selectable_label(key.is_none(), automatic).clicked() {
+            state.write_settings(|s| {
+                if input {
+                    s.mirror_source = None
+                } else {
+                    s.target = None
+                }
+            });
+        }
+        ui.separator();
+        for d in &snapshot.displays {
+            if input && d.is_vdd {
+                continue;
+            }
+            let selected = key.as_ref().is_some_and(|k| d.key.same_connector(k));
+            let label = format!("{}   ·   {}", screen_label(d, snapshot), d.size_text());
+            if ui
+                .add(egui::Button::selectable(selected, &label).truncate())
+                .on_hover_text(&label)
+                .clicked()
+            {
+                state.write_settings(|s| {
+                    if input {
+                        s.mirror_source = Some(d.key.clone())
+                    } else {
+                        s.target = Some(d.key.clone())
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -1455,7 +1650,7 @@ fn toast_and_modal(ui: &mut Ui, state: &mut UiState, pal: &Palette) {
     }
     let pending = state.ui.confirm.clone();
     let mut cancel = false;
-    let mut confirm: Option<ConfirmAction> = None;
+    let mut confirm = false;
     if let Some(confirm_data) = &pending {
         let response = egui::Modal::new(egui::Id::new(("confirm_action", &confirm_data.heading)))
             .frame(egui::Frame::window(ui.style()).inner_margin(Margin::same(20)))
@@ -1480,7 +1675,7 @@ fn toast_and_modal(ui: &mut Ui, state: &mut UiState, pal: &Palette) {
                         )
                         .clicked()
                     {
-                        confirm = Some(confirm_data.action);
+                        confirm = true;
                     }
                 });
             });
@@ -1490,9 +1685,10 @@ fn toast_and_modal(ui: &mut Ui, state: &mut UiState, pal: &Palette) {
     }
     if cancel {
         state.ui.confirm = None;
-    } else if let Some(action) = confirm {
-        state.ui.confirm = None;
-        state.execute_confirm(action);
+    } else if confirm {
+        if let Some(pending) = state.ui.confirm.take() {
+            state.execute_confirm(pending);
+        }
     }
 }
 

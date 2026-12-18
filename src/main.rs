@@ -298,6 +298,8 @@ fn run_application(options: RunOptions) -> Result<ApplicationExit> {
 
 fn run_diagnose(output: Option<&Path>) -> i32 {
     let displays = display_topo::enumerate_displays();
+    let connected = display_topo::connected_displays();
+    let automatic = displaystretch::model::AppSettings::default();
     let windows = display_topo::list_capture_windows();
     let vdd = vdd_bridge::probe();
     let report = json!({
@@ -306,6 +308,9 @@ fn run_diagnose(output: Option<&Path>) -> i32 {
         "generated_unix_ms": unix_millis(),
         "platform": "windows-x64",
         "display_count": displays.len(),
+        "auto_source": automatic.mirror_display(&connected),
+        "auto_target": automatic.output_display(&connected),
+        "connected_displays": connected,
         "capture_window_count": windows.len(),
         "displays": displays,
         "capture_windows": windows.iter().take(40).collect::<Vec<_>>(),

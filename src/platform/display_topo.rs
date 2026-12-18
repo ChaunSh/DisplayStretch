@@ -36,7 +36,9 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_SOURCE_MODE,
     DISPLAYCONFIG_TARGET_DEVICE_NAME, DISPLAYCONFIG_TARGET_MODE,
     DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
-    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS, QueryDisplayConfig,
+    SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE,
+    SetDisplayConfig,
 };
 use windows::Win32::Foundation::{
     COLORREF, ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GetLastError,
@@ -96,6 +98,170 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
         .into_iter()
         .map(|resolved| resolved.info)
         .collect()
+}
+
+/// Also expose physical targets that Windows currently clones or has disabled.
+/// QDC_ALL_PATHS can return dozens of possible sources per connector. Never
+/// treat one of those hypothetical sources as a usable HMONITOR.
+pub fn connected_displays() -> Vec<DisplayInfo> {
+    let mut displays = enumerate_displays();
+    let Some((paths, _)) = query_paths_and_modes(QDC_ALL_PATHS) else {
+        return displays;
+    };
+    let mut seen: HashSet<_> = displays
+        .iter()
+        .map(|d| (d.key.adapter_luid, d.key.target_id))
+        .collect();
+    for path in paths {
+        let t = path.targetInfo;
+        let luid = luid_to_u64(t.adapterId);
+        if !t.targetAvailable.as_bool() || !seen.insert((luid, t.id)) {
+            continue;
+        }
+        let Some(name) = target_name(&t) else {
+            continue;
+        };
+        let friendly_name = from_wide(&name.monitorFriendlyDeviceName);
+        let device_path = from_wide(&name.monitorDevicePath);
+        let tech = name.outputTechnology;
+        let (device_kind, is_vdd) = classify_display(tech, &friendly_name, &device_path);
+        if is_vdd
+            || !matches!(device_kind, DeviceKind::Internal | DeviceKind::External)
+            || (device_path.is_empty() && friendly_name.is_empty())
+        {
+            continue;
+        }
+        displays.push(DisplayInfo {
+            key: MonitorKey {
+                gdi_device: format!("待扩展屏 {}", t.id),
+                adapter_luid: luid,
+                target_id: t.id,
+            },
+            friendly_name,
+            device_kind,
+            output_technology: output_technology_label(tech).into(),
+            ..Default::default()
+        });
+    }
+    displays
+}
+
+fn target_name(
+    target: &DISPLAYCONFIG_PATH_TARGET_INFO,
+) -> Option<DISPLAYCONFIG_TARGET_DEVICE_NAME> {
+    let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+    name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    name.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+    name.header.adapterId = target.adapterId;
+    name.header.id = target.id;
+    (unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } == 0).then_some(name)
+}
+
+fn cloned_paths(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]) -> bool {
+    let mut sources = HashSet::new();
+    let mut origins = HashSet::new();
+    paths.iter().any(|path| {
+        let s = &path.sourceInfo;
+        !sources.insert((luid_to_u64(s.adapterId), s.id))
+            || find_source_mode(modes, s)
+                .is_some_and(|mode| !origins.insert((mode.position.x, mode.position.y)))
+    })
+}
+
+/// The engine holds this only if it actually switched the Windows topology.
+pub(crate) struct DesktopRestore {
+    paths: Vec<DISPLAYCONFIG_PATH_INFO>,
+    modes: Vec<DISPLAYCONFIG_MODE_INFO>,
+    applied: Option<Vec<DesktopEntry>>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct DesktopEntry(u64, u32, i32, i32, u32, u32, u32);
+
+fn desktop_layout(displays: &[DisplayInfo]) -> Vec<DesktopEntry> {
+    let mut layout: Vec<_> = displays
+        .iter()
+        .filter(|d| d.has_desktop() && !d.is_vdd)
+        .map(|d| {
+            DesktopEntry(
+                d.key.adapter_luid,
+                d.key.target_id,
+                d.x,
+                d.y,
+                d.width,
+                d.height,
+                d.rotation_deg,
+            )
+        })
+        .collect();
+    layout.sort_unstable();
+    layout
+}
+
+impl DesktopRestore {
+    /// Check the active paths, not just EnumDisplayMonitors, which collapses clones.
+    pub(crate) fn extend_if_needed(needs_desktop: bool) -> Result<Option<Self>, String> {
+        let (paths, modes) = query_paths_and_modes(QDC_ONLY_ACTIVE_PATHS)
+            .filter(|(p, m)| !p.is_empty() && !m.is_empty())
+            .ok_or("无法读取 Windows 显示配置，已取消输出。")?;
+        if !needs_desktop && !cloned_paths(&paths, &modes) {
+            return Ok(None);
+        }
+        let validate = unsafe {
+            SetDisplayConfig(
+                Some(&paths),
+                Some(&modes),
+                SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+            )
+        };
+        if validate != 0 {
+            return Err(format!(
+                "原显示配置无法通过恢复校验（错误 {validate}），未切换模式。"
+            ));
+        }
+        let result = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+        if result != 0 {
+            return Err(format!(
+                "Windows 未能切换到扩展模式（错误 {result}）。请检查连接并重试。"
+            ));
+        }
+        Ok(Some(Self {
+            paths,
+            modes,
+            applied: None,
+        }))
+    }
+
+    pub(crate) fn remember(&mut self, displays: &[DisplayInfo]) {
+        self.applied = Some(desktop_layout(displays));
+    }
+
+    pub(crate) fn restore(self) -> Result<(), String> {
+        if self
+            .applied
+            .is_some_and(|layout| layout != desktop_layout(&enumerate_displays()))
+        {
+            return Err("显示器连接或布局已另行更改，已保留当前布局。".into());
+        }
+        let result = unsafe {
+            SetDisplayConfig(
+                Some(&self.paths),
+                Some(&self.modes),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+            )
+        };
+        if result != 0 {
+            return Err(format!(
+                "无法恢复原显示模式（错误 {result}），请用 Win + P 检查。"
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn independent_desktops() -> bool {
+    query_paths_and_modes(QDC_ONLY_ACTIVE_PATHS)
+        .is_some_and(|(p, m)| !p.is_empty() && !cloned_paths(&p, &m))
 }
 
 /// Enumerate visible, titled, non-cloaked top-level application windows in
@@ -511,15 +677,16 @@ struct ActivePath {
     source_rect: Option<(i32, i32, u32, u32)>,
 }
 
-fn query_paths_and_modes() -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+fn query_paths_and_modes(
+    flags: QUERY_DISPLAY_CONFIG_FLAGS,
+) -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
     // The topology can change between the size query and the data query, so
     // retry a few times on ERROR_INSUFFICIENT_BUFFER.
     for _attempt in 0..4 {
         let mut path_count = 0u32;
         let mut mode_count = 0u32;
-        let status = unsafe {
-            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
-        };
+        let status =
+            unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) };
         if status != ERROR_SUCCESS {
             log::warn!(
                 "GetDisplayConfigBufferSizes failed (Win32 error {})",
@@ -536,7 +703,7 @@ fn query_paths_and_modes() -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYC
         let mut actual_modes = mode_count;
         let status = unsafe {
             QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
+                flags,
                 &mut actual_paths,
                 paths.as_mut_ptr(),
                 &mut actual_modes,
@@ -565,7 +732,7 @@ fn query_paths_and_modes() -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYC
 }
 
 fn query_active_paths() -> Vec<ActivePath> {
-    let Some((paths, modes)) = query_paths_and_modes() else {
+    let Some((paths, modes)) = query_paths_and_modes(QDC_ONLY_ACTIVE_PATHS) else {
         return Vec::new();
     };
     let mut active = Vec::with_capacity(paths.len());
@@ -587,20 +754,14 @@ fn query_active_paths() -> Vec<ActivePath> {
         }
 
         // Friendly target name + device path (used for virtual-display hints).
-        let mut target_name = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
-        target_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-        target_name.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
-        target_name.header.adapterId = target.adapterId;
-        target_name.header.id = target.id;
-        let (friendly_name, device_path) =
-            if unsafe { DisplayConfigGetDeviceInfo(&mut target_name.header) } == 0 {
-                (
-                    from_wide(&target_name.monitorFriendlyDeviceName),
-                    from_wide(&target_name.monitorDevicePath),
-                )
-            } else {
-                (String::new(), String::new())
-            };
+        let (friendly_name, device_path) = if let Some(target_name) = target_name(target) {
+            (
+                from_wide(&target_name.monitorFriendlyDeviceName),
+                from_wide(&target_name.monitorDevicePath),
+            )
+        } else {
+            (String::new(), String::new())
+        };
 
         // Source GDI device name (usually `\\.\DISPLAYn`).
         let mut source_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
@@ -1718,6 +1879,67 @@ mod tests {
             height,
             primary,
         }
+    }
+
+    #[test]
+    #[ignore = "read-only Windows display topology and restore validation (no SDC_APPLY)"]
+    fn windows_accepts_saved_desktop_for_restore() {
+        let (paths, modes) = query_paths_and_modes(QDC_ONLY_ACTIVE_PATHS).expect("active paths");
+        assert!(!paths.is_empty());
+        let status = unsafe {
+            SetDisplayConfig(
+                Some(&paths),
+                Some(&modes),
+                SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+            )
+        };
+        assert_eq!(status, 0);
+        println!(
+            "Validated {} active paths and {} modes",
+            paths.len(),
+            modes.len()
+        );
+    }
+
+    #[test]
+    fn cloned_paths_match_source_identity_or_coincident_desktop_origins() {
+        let mut paths = [DISPLAYCONFIG_PATH_INFO::default(); 2];
+        paths[1].targetInfo.id = 30;
+        assert!(cloned_paths(&paths, &[]));
+        paths[1].sourceInfo.id = 1;
+        assert!(!cloned_paths(&paths, &[]));
+        let mut modes = [DISPLAYCONFIG_MODE_INFO::default(); 2];
+        for (id, mode) in modes.iter_mut().enumerate() {
+            mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+            mode.id = id as u32;
+            mode.Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE::default();
+        }
+        assert!(cloned_paths(&paths, &modes));
+        modes[1].Anonymous.sourceMode.position.x = -1920;
+        assert!(!cloned_paths(&paths, &modes));
+        paths[1].sourceInfo.id = 0;
+        paths[1].sourceInfo.adapterId.LowPart = 2;
+        assert!(!cloned_paths(&paths, &[]));
+    }
+
+    #[test]
+    fn desktop_signature_ignores_vdd_but_detects_manual_rearrangement() {
+        let screen = DisplayInfo {
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        };
+        let mut devices = vec![
+            screen.clone(),
+            DisplayInfo {
+                is_vdd: true,
+                ..screen.clone()
+            },
+        ];
+        let before = desktop_layout(&[screen]);
+        assert!(before == desktop_layout(&devices));
+        devices[0].x = -100;
+        assert!(before != desktop_layout(&devices));
     }
 
     #[test]

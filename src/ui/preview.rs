@@ -19,7 +19,7 @@ pub(super) fn panel(ui: &mut Ui, state: &mut UiState, pal: &Palette, snapshot: &
     card(ui, pal, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            section_title(ui, pal, "输出示意");
+            section_title(ui, pal, "校准图样");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 muted(
                     ui,

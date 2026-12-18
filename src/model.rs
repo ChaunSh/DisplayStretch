@@ -21,7 +21,7 @@ pub const LOG_RING_CAPACITY: usize = 160;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputMode {
-    /// A1: mirror the primary monitor into the LED wall with optional black bars.
+    /// A1: mirror a physical screen. Keep the serialized mode name for old profiles.
     #[default]
     MirrorPrimary,
     /// A2: capture a single selected top-level window.
@@ -51,7 +51,7 @@ impl OutputMode {
 
     pub const fn label(self) -> &'static str {
         match self {
-            OutputMode::MirrorPrimary => "A1 · 主屏镜像",
+            OutputMode::MirrorPrimary => "A1 · 屏幕镜像",
             OutputMode::Window => "A2 · 指定窗口",
             OutputMode::VirtualStandard => "A3 · 16:9 虚拟屏",
             OutputMode::VirtualWide => "B · 宽幅虚拟屏满铺",
@@ -61,7 +61,7 @@ impl OutputMode {
     pub const fn help(self) -> &'static str {
         match self {
             OutputMode::MirrorPrimary => {
-                "在扩展屏模式下捕获主屏，不切换 Windows 复制模式；不同宽高比自动黑边。"
+                "优先捕获笔记本内置屏，也可自行选屏。开始输出时自动切换到扩展桌面。"
             }
             OutputMode::Window => {
                 "只捕获一个指定窗口（含硬件光标），最小化、关闭或受保护窗口会明确报错。"
@@ -225,6 +225,14 @@ pub struct MonitorKey {
 }
 
 impl MonitorKey {
+    /// Windows can reassign GDI names when a cloned output becomes independent.
+    pub fn same_connector(&self, other: &Self) -> bool {
+        self == other
+            || (self.adapter_luid != 0
+                && self.adapter_luid == other.adapter_luid
+                && self.target_id == other.target_id)
+    }
+
     pub fn is_valid(&self) -> bool {
         !self.gdi_device.is_empty()
     }
@@ -283,6 +291,11 @@ pub struct DisplayInfo {
 }
 
 impl DisplayInfo {
+    /// Connected targets without an independent GDI desktop have no dimensions yet.
+    pub fn has_desktop(&self) -> bool {
+        self.width > 0 && self.height > 0
+    }
+
     /// A target that is unambiguously an external physical HDMI/DP/etc. panel.
     /// Anything else requires the second confirmation before output starts.
     pub fn is_external_physical(&self) -> bool {
@@ -290,6 +303,9 @@ impl DisplayInfo {
     }
 
     pub fn size_text(&self) -> String {
+        if !self.has_desktop() {
+            return "待扩展".into();
+        }
         format!(
             "{} × {} @ {:.2} Hz",
             self.width, self.height, self.refresh_hz
@@ -306,7 +322,7 @@ impl DisplayInfo {
 
     pub fn confirmation_reason(&self) -> String {
         if self.is_primary {
-            "所选目标是 Windows 主屏。全屏输出会覆盖主屏，A1 还可能捕获到输出窗口自身。".into()
+            "所选目标是 Windows 主屏。全屏输出会覆盖此屏幕。".into()
         } else if self.is_vdd || self.device_kind == DeviceKind::Virtual {
             "这是虚拟显示器。输出到虚拟屏可能造成循环捕获，或无法在实体屏上看到画面。".into()
         } else if self.device_kind == DeviceKind::Internal {
@@ -516,8 +532,11 @@ pub struct AppSettings {
     pub hdr_enabled: bool,
     pub virtual_display: VirtualDisplayPrefs,
     pub theme: ThemePreference,
-    /// Manually selected target. Persisted as stable identity, never HMONITOR.
+    /// None follows the only eligible external display.
     pub target: Option<MonitorKey>,
+    /// A1 override. None follows the embedded panel, then the physical primary.
+    pub mirror_source: Option<MonitorKey>,
+    pub preview_paused: bool,
     pub source: SourceChoice,
     pub selected_profile: Option<String>,
     pub hotkeys: HotkeySettings,
@@ -534,6 +553,8 @@ impl Default for AppSettings {
             virtual_display: VirtualDisplayPrefs::default(),
             theme: ThemePreference::System,
             target: None,
+            mirror_source: None,
+            preview_paused: false,
             source: SourceChoice::PrimaryMonitor,
             selected_profile: None,
             hotkeys: HotkeySettings::default(),
@@ -542,6 +563,42 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn mirror_display<'a>(&self, displays: &'a [DisplayInfo]) -> Option<&'a DisplayInfo> {
+        if let Some(key) = &self.mirror_source {
+            return displays
+                .iter()
+                .find(|d| d.key.same_connector(key) && !d.is_vdd);
+        }
+        displays
+            .iter()
+            .filter(|d| d.device_kind == DeviceKind::Internal && !d.is_vdd)
+            .max_by_key(|d| (d.has_desktop(), d.is_primary))
+            .or_else(|| {
+                displays
+                    .iter()
+                    .find(|d| d.is_primary && !d.is_vdd && d.device_kind != DeviceKind::Virtual)
+            })
+            .or_else(|| {
+                displays
+                    .iter()
+                    .find(|d| d.is_external_physical() && d.has_desktop())
+            })
+    }
+
+    pub fn output_display<'a>(&self, displays: &'a [DisplayInfo]) -> Option<&'a DisplayInfo> {
+        if let Some(key) = &self.target {
+            return displays.iter().find(|d| d.key.same_connector(key));
+        }
+        let source = (self.mode == OutputMode::MirrorPrimary)
+            .then(|| self.mirror_display(displays))
+            .flatten();
+        let mut eligible = displays.iter().filter(|d| {
+            d.is_external_physical() && !source.is_some_and(|s| s.key.same_connector(&d.key))
+        });
+        let first = eligible.next()?;
+        eligible.next().is_none().then_some(first)
+    }
+
     pub fn sanitize(&mut self) {
         self.schema_version = SETTINGS_SCHEMA_VERSION;
         self.calibration.sanitize();
@@ -759,6 +816,9 @@ pub struct EngineSnapshot {
     pub phase: EnginePhase,
     pub active_mode: Option<ActiveMode>,
     pub active_target: Option<MonitorKey>,
+    pub active_source: Option<MonitorKey>,
+    pub extended_by_app: bool,
+    pub desktop_notice: Option<String>,
     pub active_target_name: String,
     pub source_summary: String,
     pub output_size: Option<[u32; 2]>,

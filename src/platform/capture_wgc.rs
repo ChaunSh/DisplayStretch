@@ -269,6 +269,21 @@ impl CaptureSession {
     /// capture always includes the mouse cursor; the call fails if cursor capture
     /// cannot be enabled.
     pub fn start(device: &ID3D11Device, target: CaptureTarget, prefer_hdr: bool) -> Result<Self> {
+        Self::start_with_interval(device, target, prefer_hdr, 0)
+    }
+
+    /// SDR preview on the panel device. Older systems ignore the WGC throttle,
+    /// so the panel also limits how frequently it acquires new frames.
+    pub(crate) fn preview(device: &ID3D11Device, target: CaptureTarget) -> Result<Self> {
+        Self::start_with_interval(device, target, false, 10_000_000 / 15)
+    }
+
+    fn start_with_interval(
+        device: &ID3D11Device,
+        target: CaptureTarget,
+        prefer_hdr: bool,
+        interval: i64,
+    ) -> Result<Self> {
         ensure_winrt_mta();
         ensure_capture_supported().map_err(|message| anyhow!(message))?;
         validate_target(target)?;
@@ -359,11 +374,9 @@ impl CaptureSession {
             );
         }
 
-        // Remove the minimum-update-interval throttle so WGC delivers every
-        // composed frame. Optional API (Windows 10 20H2+), so best effort.
-        if let Err(err) = capture_session.SetMinUpdateInterval(TimeSpan { Duration: 0 }) {
+        if let Err(err) = capture_session.SetMinUpdateInterval(TimeSpan { Duration: interval }) {
             log::debug!(
-                "无法设置 WGC MinUpdateInterval=0（使用系统默认值）：{}",
+                "无法设置 WGC MinUpdateInterval={interval}（使用系统默认值）：{}",
                 describe_error(&err)
             );
         }
