@@ -429,7 +429,7 @@ pub struct VirtualDisplayPrefs {
     pub b_width: u32,
     pub b_height: u32,
     pub refresh_hz: u32,
-    /// Turn VDD's display count off on normal app exit / mode exit when on.
+    /// Keep the saved preference key. Park the PnP adapter between sessions.
     pub disable_on_exit: bool,
 }
 
@@ -774,6 +774,9 @@ pub struct PerfStats {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VddStatus {
     pub installed: bool,
+    /// A bound, disabled MttVDD adapter has no pipe until we enable it.
+    pub standby: bool,
+    pub can_install: bool,
     pub pipe_reachable: bool,
     pub config_present: bool,
     pub config_path: String,
@@ -786,14 +789,23 @@ pub struct VddStatus {
 
 impl VddStatus {
     pub fn ready(&self) -> bool {
-        self.installed && self.pipe_reachable && self.config_present
+        self.installed && self.pipe_reachable && self.config_present && self.probe_error.is_none()
+    }
+
+    pub fn can_start(&self) -> bool {
+        self.ready()
+            || (self.installed && self.standby && self.config_present && self.probe_error.is_none())
     }
 
     pub fn short_label(&self) -> &'static str {
-        if self.ready() {
+        if self.can_start() && self.standby {
+            "VDD 待机 · 可启用"
+        } else if self.ready() {
             "VDD 已就绪"
         } else if self.installed {
-            "VDD 已安装 · 未响应"
+            "VDD 已安装 · 不可用"
+        } else if self.probe_error.is_some() {
+            "VDD 不可用"
         } else {
             "未检测到 VDD"
         }
@@ -842,6 +854,8 @@ pub struct EngineSnapshot {
     pub displays_refreshed_unix_ms: u64,
     pub windows: Vec<CaptureWindowInfo>,
     pub vdd: VddStatus,
+    pub vdd_busy: bool,
+    pub vdd_feedback: Option<String>,
     pub virtual_display: VirtualDisplayRuntime,
     /// True while the escape hatch has hidden/released an output session.
     pub emergency_triggered: bool,
@@ -867,6 +881,7 @@ impl EngineSnapshot {
 pub enum EngineCommand {
     RefreshDisplays,
     ProbeVdd,
+    InstallVdd,
     Start(OutputMode),
     StartCalibration,
     Stop,
@@ -875,7 +890,7 @@ pub enum EngineCommand {
     ToggleOutput,
     ToggleModeAb,
     Emergency,
-    /// Clean up the VDD display count without stopping the engine.
+    /// Park the idle adapter without uninstalling its driver.
     ShutdownVirtualDisplay,
     /// Final cleanup then exit the engine thread.
     Shutdown,

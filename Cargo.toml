@@ -1,6 +1,6 @@
 [package]
 name = "displaystretch"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 description = "GPU geometric pre-compensation for stretched or cropped LED walls on Windows"
@@ -32,6 +32,7 @@ windows = { version = "0.62.2", features = [
     "Graphics_DirectX_Direct3D11",
     "UI",
     "Win32_Devices_Display",
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",

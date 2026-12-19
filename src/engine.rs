@@ -6,7 +6,7 @@
 //! All structural transitions (start, stop, switch, disconnect, emergency)
 //! release resources in a deterministic order before publishing a new state.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -26,7 +26,7 @@ use crate::platform::render_d3d11::{
     OutputCreateOptions, OutputSurface, create_texture_srv, take_close_requested,
 };
 use crate::platform::runtime;
-use crate::platform::vdd_bridge::{self, VddEnableRequest, VddProtocol};
+use crate::platform::vdd_bridge::{self, ManagedDisplay, VddEnableRequest};
 
 const LOG_CAPACITY: usize = 160;
 const START_TIMEOUT: Duration = Duration::from_secs(8);
@@ -51,14 +51,6 @@ pub fn spawn_engine(
         })
         .map_err(|error| anyhow::anyhow!("无法创建捕获与渲染引擎线程：{error}"))?;
     Ok(handle)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct VddConfigKey {
-    width: u32,
-    height: u32,
-    refresh_hz: u32,
-    gpu_friendly_name: String,
 }
 
 struct PerfTracker {
@@ -191,7 +183,7 @@ struct Engine {
     session: Option<ActiveSession>,
     desktop_restore: Option<display_topo::DesktopRestore>,
     vdd_owned: bool,
-    vdd_config: Option<VddConfigKey>,
+    vdd_manager: Option<ManagedDisplay>,
     last_a_mode: OutputMode,
     last_tick_presented: bool,
 }
@@ -214,7 +206,7 @@ impl Engine {
             session: None,
             desktop_restore: None,
             vdd_owned: false,
-            vdd_config: None,
+            vdd_manager: None,
             last_a_mode,
             last_tick_presented: false,
         };
@@ -457,13 +449,6 @@ impl Engine {
         }
     }
 
-    fn refresh_vdd_snapshot(&mut self) {
-        let displays = self.snapshot().displays;
-        let mut status = vdd_bridge::probe();
-        status.display_present = displays.iter().any(|display| display.is_vdd);
-        self.update_snapshot(|snapshot| snapshot.vdd = status);
-    }
-
     // ------------------------------------------------------------------
     // Command handling
     // ------------------------------------------------------------------
@@ -473,10 +458,11 @@ impl Engine {
         match command {
             EngineCommand::RefreshDisplays => self.refresh_all(true),
             EngineCommand::ProbeVdd => {
-                self.refresh_vdd_snapshot();
+                self.refresh_all(false);
+                self.update_snapshot(|s| s.vdd_feedback = None);
                 let status = self.snapshot().vdd;
                 self.log_event(
-                    if status.ready() {
+                    if status.can_start() {
                         LogLevel::Info
                     } else {
                         LogLevel::Warn
@@ -498,7 +484,8 @@ impl Engine {
                     self.stop_session(StopReason::Emergency);
                 }
             }
-            EngineCommand::ShutdownVirtualDisplay => self.command_shutdown_virtual_display(),
+            EngineCommand::InstallVdd => self.driver_operation(true),
+            EngineCommand::ShutdownVirtualDisplay => self.driver_operation(false),
             EngineCommand::Shutdown => {
                 self.stop_session(StopReason::Shutdown);
                 return true;
@@ -530,6 +517,13 @@ impl Engine {
             if current == mode {
                 return;
             }
+        }
+        if mode.needs_vdd() && !self.snapshot().vdd.can_start() {
+            self.log_event(
+                LogLevel::Warn,
+                "虚拟屏不可用，已保留当前输出。请在驱动设置中重新检测。",
+            );
+            return;
         }
         self.log_event(
             LogLevel::Info,
@@ -572,56 +566,44 @@ impl Engine {
             LogLevel::Info,
             format!("热键切换模式：{} → {}", current.code(), next.code()),
         );
-        self.stop_session(StopReason::Switch);
-        self.start_output(next);
+        self.command_switch_mode(next);
     }
 
-    fn command_shutdown_virtual_display(&mut self) {
-        if self.session.is_some() {
-            self.stop_session(StopReason::User);
+    fn driver_operation(&mut self, install: bool) {
+        if self.session.is_some() || self.vdd_manager.is_some() {
+            self.log_event(LogLevel::Warn, "请先停止输出，再管理虚拟屏驱动。");
+            return;
         }
-        if self.vdd_owned {
-            self.disable_vdd_best_effort("用户请求关闭虚拟屏", true);
+        self.update_snapshot(|s| {
+            s.vdd_busy = true;
+            s.vdd_feedback = Some(
+                if install {
+                    "正在安装虚拟显示器驱动，请确认 Windows 授权提示…"
+                } else {
+                    "正在从 Windows 显示设置移除虚拟屏…"
+                }
+                .into(),
+            );
+        });
+        let result = if install {
+            vdd_bridge::install_driver()
         } else {
-            let detached = match display_topo::detach_vdd_displays() {
-                Ok(n) => {
-                    if n > 0 {
-                        self.log_event(
-                            LogLevel::Info,
-                            format!("已从 Windows 桌面分离 {n} 个 VDD 虚拟屏（无幽灵副屏残留）"),
-                        );
-                    }
-                    true
-                }
-                Err(err) => {
-                    self.log_event(
-                        LogLevel::Warn,
-                        format!("从 Windows 桌面分离 VDD 虚拟屏失败：{err}"),
-                    );
-                    false
-                }
-            };
-            // On upstream VDD 26.12.x, sending SETDISPLAYCOUNT 0 + RELOAD_DRIVER
-            // does not remove the display and crashes WUDFHost.exe via
-            // ReloadDriver(hPipe). Only use the pipe disable path when desktop
-            // detachment failed or the explicit legacy protocol is selected.
-            if !detached || vdd_bridge::effective_protocol() == VddProtocol::LegacyColon {
-                let status = vdd_bridge::probe();
-                if status.ready() {
-                    match vdd_bridge::disable_display() {
-                        Ok(()) => self.log_event(LogLevel::Info, "已发送 VDD 显示计数关闭指令"),
-                        Err(error) => self
-                            .log_event(LogLevel::Warn, format!("关闭 VDD 虚拟屏失败：{error:#}")),
-                    }
-                } else if !detached {
-                    self.log_event(
-                        LogLevel::Info,
-                        format!("VDD 当前未就绪，无需关闭虚拟屏（{}）", status.detail),
-                    );
-                }
-            }
-            self.refresh_all(false);
+            vdd_bridge::park_display()
+        };
+        self.refresh_all(false);
+        let (level, message) = match result {
+            Ok(message) => (LogLevel::Info, message),
+            Err(e) => (LogLevel::Warn, format!("{e:#}")),
+        };
+        if self.snapshot().vdd.standby {
+            self.vdd_owned = false;
+            self.update_snapshot(|s| s.virtual_display = VirtualDisplayRuntime::default());
         }
+        self.update_snapshot(|s| {
+            s.vdd_busy = false;
+            s.vdd_feedback = Some(message.clone());
+        });
+        self.log_event(level, message);
     }
 
     // ------------------------------------------------------------------
@@ -798,9 +780,32 @@ impl Engine {
             ),
         );
 
-        let vdd_state_before = (self.vdd_owned, self.vdd_config.clone());
-        match self
-            .prepare_desktop(&settings, mode == OutputMode::MirrorPrimary)
+        let owned_before = self.vdd_owned;
+        let readiness = if mode.needs_vdd() {
+            let mut status = vdd_bridge::probe();
+            status.display_present = self.snapshot().displays.iter().any(|d| d.is_vdd);
+            let available = status.can_start();
+            let detail = status
+                .probe_error
+                .clone()
+                .unwrap_or_else(|| status.detail.clone());
+            self.update_snapshot(|s| {
+                s.vdd = status;
+                s.vdd_feedback = None;
+            });
+            if available {
+                Ok(())
+            } else {
+                Err(StartFailure::new(
+                    "虚拟屏不可用",
+                    format!("{detail} 请在“驱动与高级设置”中检查 VDD。"),
+                ))
+            }
+        } else {
+            Ok(())
+        };
+        match readiness
+            .and_then(|()| self.prepare_desktop(&settings, mode == OutputMode::MirrorPrimary))
             .and_then(|pinned| self.try_start_output(mode, &pinned))
         {
             Ok(session) => {
@@ -926,10 +931,11 @@ impl Engine {
                 }
             }
             Err(failure) => {
-                let changed =
-                    vdd_state_before.0 != self.vdd_owned || vdd_state_before.1 != self.vdd_config;
-                if changed && self.vdd_owned {
-                    self.disable_vdd_best_effort("启动失败后的 VDD 回滚", true);
+                if self.vdd_manager.is_some() || (!owned_before && self.vdd_owned) {
+                    self.release_virtual_display("启动失败后的 VDD 回滚");
+                }
+                if mode.needs_vdd() {
+                    self.refresh_all(false);
                 }
                 self.restore_desktop();
                 self.update_snapshot(|snapshot| {
@@ -1072,181 +1078,71 @@ impl Engine {
                         )
                     })?;
                 let (want_w, want_h) = resolution;
-                let gpu_name = if target.adapter_name.trim().is_empty() {
-                    "default".to_string()
-                } else {
-                    target.adapter_name.clone()
-                };
-                let key = VddConfigKey {
+                if target.is_vdd {
+                    return Err(StartFailure::new(
+                        "输出目标冲突",
+                        "A3 / B 使用 MttVDD 作为信号源，请选择其他输出目标。",
+                    ));
+                }
+                if target.adapter_name.trim().is_empty() {
+                    return Err(StartFailure::new(
+                        "无法识别目标显卡",
+                        "请刷新设备后重新选择输出屏。",
+                    ));
+                }
+                let gpu_name = target.adapter_name.clone();
+                let request = VddEnableRequest {
                     width: want_w,
                     height: want_h,
                     refresh_hz: prefs.refresh_hz,
                     gpu_friendly_name: gpu_name.clone(),
                 };
-                let already_configured = self.vdd_owned && self.vdd_config.as_ref() == Some(&key);
-                if already_configured {
-                    // Reuse the virtual display created by a previous session.
-                    let refreshed = display_topo::enumerate_displays();
-                    if let Some(display) = refreshed.iter().find(|display| {
-                        display.is_vdd
-                            && display.key != target_key
-                            && display.width == want_w
-                            && display.height == want_h
-                    }) {
-                        virtual_monitor = Some(display.clone());
-                        vdd_used = true;
-                    } else {
-                        return Err(StartFailure::new(
-                            "VDD 虚拟屏未出现",
-                            format!(
-                                "已配置的 VDD 虚拟屏 {}×{}@{}Hz 当前不在显示拓扑中。请重试；如仍失败，先关闭虚拟屏再重新开始输出。",
-                                want_w, want_h, prefs.refresh_hz
-                            ),
-                        ));
-                    }
-                } else if let Some(existing) = find_matching_vdd_display(
+                let existing = find_matching_vdd_display(
                     &displays,
                     &target_key,
                     want_w,
                     want_h,
                     prefs.refresh_hz,
                     &gpu_name,
-                ) {
-                    // An active VDD monitor with the exact requested resolution,
-                    // compatible refresh rate, and matching GPU is already in the
-                    // topology. Reuse it directly without triggering a redundant
-                    // UAC elevation and PnP device restart.
-                    self.log_event(
-                        LogLevel::Info,
-                        format!(
-                            "VDD：复用当前拓扑中已就绪的虚拟屏 {}×{}@{:.2}Hz（{}，GPU={}），无需重新提权配置",
-                            existing.width,
-                            existing.height,
-                            existing.refresh_hz,
-                            existing.key.gdi_device,
-                            if existing.adapter_name.is_empty() {
-                                "未知"
-                            } else {
-                                existing.adapter_name.as_str()
-                            }
-                        ),
-                    );
-                    virtual_monitor = Some(existing);
-                    vdd_used = true;
-                } else {
-                    let mut probe = vdd_bridge::probe();
-                    probe.display_present = displays.iter().any(|display| display.is_vdd);
-                    let ready = probe.ready();
-                    let detail = probe.detail.clone();
-                    self.update_snapshot(|snapshot| snapshot.vdd = probe);
-                    if !ready {
-                        return Err(StartFailure::new(
-                            "VDD 虚拟显示器未就绪",
-                            format!(
-                                "{}。当前仅模式 A1 / A2 可用。请按 README 的 VDD 章节安装或修复驱动，然后重新检测并刷新显示拓扑。",
-                                if detail.trim().is_empty() {
-                                    "官方 Virtual-Display-Driver 未运行".to_string()
-                                } else {
-                                    detail
-                                }
-                            ),
-                        ));
-                    }
-                    let before: HashSet<MonitorKey> =
-                        displays.iter().map(|display| display.key.clone()).collect();
-                    let mut attached_without_uac = false;
-                    if vdd_bridge::configured_gpu_matches(&gpu_name) {
-                        match display_topo::try_attach_vdd_display(want_w, want_h, prefs.refresh_hz)
-                        {
-                            Ok(Some(gdi)) => {
-                                self.log_event(
-                                    LogLevel::Info,
-                                    format!(
-                                        "VDD：驱动已提供 {}×{}@{}Hz 且 GPU 匹配（{}），已通过用户态扩展显示附加 {gdi}，无需 UAC 提权",
-                                        want_w, want_h, prefs.refresh_hz, gpu_name
-                                    ),
-                                );
-                                self.vdd_owned = true;
-                                self.vdd_config = Some(key.clone());
-                                attached_without_uac = true;
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                log::warn!(
-                                    "VDD: 用户态尝试附加已就绪模式失败，回退提权助手配置：{err}"
-                                );
-                            }
-                        }
-                    }
-
-                    if !attached_without_uac {
-                        self.log_event(
-                            LogLevel::Info,
-                            format!(
-                                "VDD：请求创建 {}×{}@{}Hz，GPU={}；如出现 UAC 提示请确认以写入 VDD 配置",
-                                want_w, want_h, prefs.refresh_hz, gpu_name
-                            ),
+                );
+                let failure = |error: anyhow::Error| {
+                    StartFailure::new(
+                        "虚拟屏启动失败",
+                        format!("{error:#}。请检查驱动状态和 Windows 授权。"),
+                    )
+                };
+                if prefs.disable_on_exit {
+                    // Even a matching live display needs a stop/parent-exit guard.
+                    self.update_snapshot(|s| {
+                        s.status_detail = "正在启用虚拟屏，请确认 Windows 授权提示…".into()
+                    });
+                    self.vdd_manager = Some(ManagedDisplay::start(&request).map_err(failure)?);
+                    self.vdd_owned = true;
+                } else if existing.is_none() {
+                    let attached = self.snapshot().vdd.ready()
+                        && vdd_bridge::configured_gpu_matches(&gpu_name)
+                        && matches!(
+                            display_topo::try_attach_vdd_display(want_w, want_h, prefs.refresh_hz),
+                            Ok(Some(_))
                         );
-                        // May block on the UAC dialog. The snapshot already shows
-                        // Phase::Starting and the UI/tray thread stays responsive.
-                        vdd_bridge::enable_display(&VddEnableRequest {
-                            width: want_w,
-                            height: want_h,
-                            refresh_hz: prefs.refresh_hz,
-                            gpu_friendly_name: gpu_name,
-                        })
-                        .map_err(|error| {
-                            let text = format!("{error:#}");
-                            let headline = if text.contains("取消") || text.contains("cancel") {
-                                "已取消 UAC 提权"
-                            } else {
-                                "VDD 配置失败"
-                            };
-                            StartFailure::new(
-                                headline,
-                                format!(
-                                    "{text}。模式 A1 / A2 仍可使用。若为 UAC 取消，请重新开始并允许提权；若 VDD 未安装，请参考 README。"
-                                ),
-                            )
-                        })?;
-                        self.vdd_owned = true;
-                        self.vdd_config = Some(key);
-                        // If Windows remembered the VDD monitor as "Disconnected",
-                        // restarting the driver leaves it detached; attach it as an
-                        // independent extended display when it advertises the mode.
-                        if let Ok(Some(gdi)) =
-                            display_topo::try_attach_vdd_display(want_w, want_h, prefs.refresh_hz)
-                        {
-                            self.log_event(
-                                LogLevel::Info,
-                                format!("VDD：已在配置重载后自动扩展附加虚拟屏 {gdi}"),
-                            );
-                        }
+                    if !attached {
+                        vdd_bridge::enable_display(&request).map_err(failure)?;
                     }
-                    let (found, latest_displays) =
-                        wait_for_vdd_display(&before, &target_key, (want_w, want_h), START_TIMEOUT);
-                    self.update_snapshot(|snapshot| snapshot.displays = latest_displays);
-                    let display = found.ok_or_else(|| {
-                        StartFailure::new(
-                            "VDD 虚拟屏创建超时",
-                            format!(
-                                "已请求 VDD 创建 {}×{}@{}Hz，但 {} 秒内没有在显示拓扑中发现新的虚拟显示器。请检查驱动日志或手动重试。",
-                                want_w, want_h, prefs.refresh_hz, START_TIMEOUT.as_secs()
-                            ),
-                        )
-                    })?;
-                    if (display.width, display.height) != (want_w, want_h) {
-                        return Err(StartFailure::new(
-                            "VDD 虚拟屏分辨率未生效",
-                            format!(
-                                "期望 {}×{}，VDD 实际报告 {}×{}。请更新官方 VDD 驱动，或在高级设置中手动覆写为实际支持的分辨率。",
-                                want_w, want_h, display.width, display.height
-                            ),
-                        ));
-                    }
-                    virtual_monitor = Some(display);
-                    vdd_used = true;
+                    self.vdd_owned = true;
                 }
+                let (found, latest) = wait_for_vdd_display(&target_key, &request, START_TIMEOUT);
+                let mut status = vdd_bridge::probe();
+                status.display_present = latest.iter().any(|d| d.is_vdd);
+                self.update_snapshot(|s| {
+                    s.displays = latest;
+                    s.vdd = status;
+                });
+                virtual_monitor = Some(found.ok_or_else(|| StartFailure::new(
+                    "虚拟屏未就绪",
+                    format!("{} 秒内没有找到 {want_w}×{want_h} @ {} Hz 的 MttVDD 扩展屏。请检查驱动支持的模式。",
+                        START_TIMEOUT.as_secs(), prefs.refresh_hz),
+                ))?);
+                vdd_used = true;
 
                 let display = virtual_monitor
                     .as_ref()
@@ -2049,7 +1945,7 @@ impl Engine {
         let vdd_used = session.vdd_used;
         let is_failure = matches!(reason, StopReason::Failure { .. });
         let is_emergency = matches!(reason, StopReason::Emergency);
-        let is_shutdown = matches!(reason, StopReason::Shutdown);
+
         let is_switch = matches!(reason, StopReason::Switch);
 
         // Stop the watchdog from posting to a window that is being destroyed.
@@ -2060,17 +1956,14 @@ impl Engine {
         // capture session first, then the output surface/swap chain/window.
         drop(session);
 
-        let prefs = self.settings().virtual_display;
-        if vdd_used
-            && self.vdd_owned
-            && (prefs.disable_on_exit || is_emergency || is_failure || is_switch || is_shutdown)
+        if self.vdd_manager.is_some()
+            || (vdd_used && self.vdd_owned && (is_emergency || is_failure || is_switch))
         {
-            // Normal shutdown honours `disable_on_exit`; emergency, failure
-            // and mode switches additionally remove the virtual display so a
-            // ghost monitor cannot be left behind.
-            if prefs.disable_on_exit || is_emergency || is_failure || is_switch {
-                self.disable_vdd_best_effort("停止虚拟屏输出", true);
-            }
+            self.update_snapshot(|s| {
+                s.phase = EnginePhase::Stopping;
+                s.status_detail = "正在释放虚拟屏…".into();
+            });
+            self.release_virtual_display("停止虚拟屏输出");
         }
 
         self.update_snapshot(|s| s.active_source = None);
@@ -2228,90 +2121,32 @@ impl Engine {
         }
     }
 
-    fn disable_vdd_best_effort(&mut self, context: &str, clear_runtime: bool) -> bool {
-        if !self.vdd_owned {
-            return true;
-        }
-        // Detach any active VDD display from the Windows desktop via user-mode
-        // ChangeDisplaySettingsExW so no ghost monitor remains. On upstream
-        // VDD 26.12.x, sending SETDISPLAYCOUNT 0 + RELOAD_DRIVER over the pipe
-        // does not remove the display and crashes WUDFHost.exe (eventually
-        // putting Root\MttVDD into CM_PROB_FAILED_POST_START), so only send
-        // pipe disable commands if detachment failed or LegacyColon is active.
-        let detached = match display_topo::detach_vdd_displays() {
-            Ok(n) => {
-                if n > 0 {
-                    self.log_event(
-                        LogLevel::Info,
-                        format!("VDD 虚拟屏已从桌面分离（{context}，分离 {n} 个虚拟屏）"),
-                    );
-                }
-                true
-            }
-            Err(err) => {
-                self.log_event(
-                    LogLevel::Warn,
-                    format!("分离 VDD 虚拟屏失败（{context}）：{err}"),
-                );
-                false
-            }
-        };
-        let pipe_ok = if !detached || vdd_bridge::effective_protocol() == VddProtocol::LegacyColon {
-            match vdd_bridge::disable_display() {
-                Ok(()) => true,
-                Err(error) => {
-                    self.log_event(
-                        LogLevel::Warn,
-                        format!(
-                            "发送 VDD 管道关闭命令失败（{context}）：{error:#}。{}",
-                            if detached {
-                                "已通过 Windows 显示设置分离虚拟屏，桌面无幽灵副屏残留。"
-                            } else {
-                                "虚拟屏可能仍然存在；可在 Windows 显示设置中关闭。"
-                            }
-                        ),
-                    );
-                    false
-                }
-            }
+    fn release_virtual_display(&mut self, context: &str) {
+        let result = if let Some(manager) = self.vdd_manager.take() {
+            manager.stop()
         } else {
-            false
+            // Auto-removal is off. On a failed start or emergency, only
+            // detach the desktop we added and leave the adapter enabled.
+            display_topo::detach_vdd_displays()
+                .map(|_| ())
+                .map_err(anyhow::Error::msg)
         };
-        if detached || pipe_ok {
-            self.vdd_owned = false;
-            self.vdd_config = None;
-            if clear_runtime {
-                let latest = display_topo::enumerate_displays();
-                let still_present = latest.iter().any(|d| d.is_vdd);
-                self.update_snapshot(|snapshot| {
-                    snapshot.displays = latest;
-                    snapshot.vdd.display_present = still_present;
-                    snapshot.virtual_display.active = false;
-                    snapshot.virtual_display.virtual_monitor = None;
-                });
+        self.vdd_owned = false;
+        self.refresh_all(false);
+        self.update_snapshot(|s| s.virtual_display = VirtualDisplayRuntime::default());
+        match result {
+            Ok(()) => self.log_event(LogLevel::Info, format!("{context}，虚拟屏已释放。")),
+            Err(e) => {
+                let message = format!("{context}失败，{e:#} 请在驱动设置中重试移除。");
+                self.update_snapshot(|s| s.vdd_feedback = Some(message.clone()));
+                self.log_event(LogLevel::Warn, message);
             }
-            self.log_event(LogLevel::Info, format!("VDD 虚拟屏已关闭（{context}）"));
-            true
-        } else {
-            self.update_snapshot(|snapshot| {
-                snapshot.vdd.detail =
-                    "关闭 VDD 虚拟屏失败；虚拟屏可能仍存在于 Windows 显示设置中。".to_string();
-            });
-            false
         }
     }
 
     fn cleanup_vdd_on_exit(&mut self) {
-        if self.vdd_owned {
-            let disable = self.settings().virtual_display.disable_on_exit;
-            if disable {
-                self.disable_vdd_best_effort("应用退出", true);
-            } else {
-                self.log_event(
-                    LogLevel::Info,
-                    "VDD 虚拟屏按“关闭输出时禁用虚拟屏=关”的设置保留；可在 Windows 显示设置中手动关闭",
-                );
-            }
+        if self.vdd_manager.is_some() {
+            self.release_virtual_display("应用退出");
         }
         self.shared
             .overlay_hwnd
@@ -2326,53 +2161,40 @@ fn lock_settings(shared: &SharedControl) -> std::sync::MutexGuard<'_, AppSetting
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Poll for the VDD monitor created by this request. A candidate must be new
-/// relative to the pre-enable topology, not be the target itself, and appear
-/// as a VDD/virtual display. Returns the latest topology even on timeout.
+/// Windows may remember an adapter as disconnected. Its modes can appear
+/// later than the UMDF pipe, so retry attachment until the topology settles.
 fn wait_for_vdd_display(
-    before: &HashSet<MonitorKey>,
     target_key: &MonitorKey,
-    expected_size: (u32, u32),
+    request: &VddEnableRequest,
     timeout: Duration,
 ) -> (Option<DisplayInfo>, Vec<DisplayInfo>) {
     let deadline = Instant::now() + timeout;
-    let mut latest: Vec<DisplayInfo>;
-    let mut fallback: Option<DisplayInfo>;
+    let mut retry_attach = Instant::now();
     loop {
-        latest = display_topo::enumerate_displays();
-        fallback = None;
-        let mut preexisting_match: Option<DisplayInfo> = None;
-        for display in &latest {
-            if display.key == *target_key || before.contains(&display.key) {
-                // A previous VDD shutdown can leave the virtual monitor in
-                // the topology (upstream driver reload limitation). If its
-                // key survives a new apply, accept the pre-existing monitor
-                // with the requested size instead of waiting for a "new"
-                // key that will never appear. WGC startup itself is retried
-                // below because DWM may still reject it briefly.
-                if display.key != *target_key
-                    && (display.is_vdd || display.device_kind == DeviceKind::Virtual)
-                    && (display.width, display.height) == expected_size
-                    && preexisting_match.is_none()
-                {
-                    preexisting_match = Some(display.clone());
-                }
-                continue;
-            }
-            if display.is_vdd || display.device_kind == DeviceKind::Virtual {
-                if (display.width, display.height) == expected_size {
-                    return (Some(display.clone()), latest);
-                }
-                if fallback.is_none() {
-                    fallback = Some(display.clone());
-                }
-            }
+        let latest = display_topo::enumerate_displays();
+        let found = latest
+            .iter()
+            .find(|d| {
+                d.is_vdd
+                    && d.key != *target_key
+                    && d.has_desktop()
+                    && (d.width, d.height) == (request.width, request.height)
+                    && (d.refresh_hz <= 0.0
+                        || (d.refresh_hz - request.refresh_hz as f64).abs() <= 1.5)
+            })
+            .cloned();
+        if found.is_some() || Instant::now() >= deadline {
+            return (found, latest);
         }
-        if let Some(display) = preexisting_match {
-            return (Some(display), latest);
-        }
-        if Instant::now() >= deadline {
-            return (fallback, latest);
+        if Instant::now() >= retry_attach {
+            if let Err(e) = display_topo::try_attach_vdd_display(
+                request.width,
+                request.height,
+                request.refresh_hz,
+            ) {
+                log::warn!("VDD 扩展附加暂未成功，{e}");
+            }
+            retry_attach = Instant::now() + Duration::from_millis(800);
         }
         thread::sleep(Duration::from_millis(160));
     }

@@ -437,7 +437,7 @@ pub fn try_attach_vdd_display(
 }
 
 /// Detach any currently attached, non-primary VDD virtual display from the
-/// Windows desktop so no ghost monitor remains after stopping/exiting A3/B.
+/// Windows desktop. The adapter remains visible in Windows display settings.
 ///
 /// Physical monitors, primary monitors, and third-party virtual displays
 /// (Parsec, GameViewer, Oculus, ...) are never touched.
@@ -489,7 +489,7 @@ pub fn detach_vdd_displays() -> Result<usize, String> {
             commit.0
         ));
     }
-    log::info!("VDD: 已从 Windows 桌面分离 {staged} 个 VDD 虚拟屏（无幽灵副屏残留）");
+    log::info!("VDD: 已从桌面分离 {staged} 个虚拟屏，设备仍处于启用状态");
     Ok(staged)
 }
 
@@ -529,13 +529,16 @@ fn enumerate_vdd_gdi_devices() -> Vec<VddGdiDevice> {
         } else {
             String::new()
         };
-        let monitor_desc = if monitor_connected {
-            from_wide(&monitor.DeviceString)
-        } else {
-            String::new()
-        };
-        let haystack = format!("{adapter_desc} {monitor_desc} {monitor_id}").to_ascii_lowercase();
-        if !looks_like_vdd(&haystack) {
+        // Topology classification also recognises USBMMIDD and IddSample.
+        // Never apply desktop changes to those other virtual display drivers.
+        let adapter_id = from_wide(&adapter.DeviceID).to_ascii_lowercase();
+        if !adapter_id.starts_with(r"root\mttvdd")
+            && !monitor_id
+                .to_ascii_lowercase()
+                .starts_with(r"monitor\mtt1337")
+            && !adapter_desc.eq_ignore_ascii_case("Virtual Display Driver")
+            && !adapter_desc.eq_ignore_ascii_case("MttVDD")
+        {
             continue;
         }
         let attached = adapter.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP.0 != 0;

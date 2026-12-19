@@ -32,32 +32,9 @@
 //! `<global>` alone, and validates the resulting document by simulating that
 //! loader before writing anything.
 //!
-//! ## Source-derived caveats (not bugs in this module)
-//!
-//! * In the upstream sources reviewed, `ReloadDriver()` calls
-//!   `InitAdapter()`, which does **not** call `loadSettings()` again. Count,
-//!   GPU and mode-list changes are read from the XML at device add time. The
-//!   pipe commands update the XML and re-initialise the adapter with the
-//!   already-loaded in-memory values. Depending on the installed build, a
-//!   device restart (`Root\MttVDD`) may be required before new XML values take
-//!   effect. This module persists the XML and issues the upstream commands,
-//!   then the **elevated helper** makes a best-effort device restart
-//!   (`Get-PnpDevice` for a present `Root\MttVDD` device followed by
-//!   `pnputil /restart-device <InstanceId>`, 30 s budget). If PowerShell or the
-//!   device is unavailable, the restart is logged and reported in the result
-//!   note but never turns a successful apply into a failure. `disable_display`
-//!   never elevates or restarts the device.
-//! * `loadSettings()` turns `<count>0</count>` into `1` ("Monitor Count is not
-//!   valid"). `SETDISPLAYCOUNT 0` may therefore not actually remove displays.
-//!   `disable_display` still sends the documented command, because that is the
-//!   only disable mechanism upstream exposes.
-//! * The companion Virtual Driver Control app never sends `RELOAD_DRIVER`
-//!   (upstream issue #351 reports an access violation in `ReloadDriver`); it
-//!   relies on `SETDISPLAYCOUNT`/`SETGPU` happening to trigger the reload.
-//!   This module follows the project brief and sends `RELOAD_DRIVER` after
-//!   those commands. Keeping the three commands is centralised in
-//!   [`VddProtocol::enable_commands`] / [`VddProtocol::disable_commands`] so a
-//!   future change is a one-line edit.
+//! The default helper uses PnP device add to reload XML. The bundled driver
+//! clamps a display count of zero to one. Parking the adapter instead removes
+//! its monitor from Windows while retaining the installed driver.
 //!
 //! # Legacy colon variant (`VddProtocol::LegacyColon`)
 //!
@@ -89,16 +66,17 @@
 //! the helper console window is hidden. Only names matching
 //! `%TEMP%\displaystretch-vdd-*.txt` are accepted for that file.
 //!
-//! Only `apply` performs the best-effort device restart (after the XML write
-//! and pipe commands have succeeded). `disable_display` sends `SETDISPLAYCOUNT
-//! 0` directly over the pipe without any UAC prompt and returns `Ok` only when
-//! the driver handled the command (or when no VDD driver is installed at all).
+//! The installer and session controller only accept embedded driver files
+//! and a fixed MttVDD hardware ID. A managed helper lives until stop or
+//! parent process exit, without accepting additional commands.
 //!
 //! `main` must call [`run_helper_from_args`] before creating any UI/engine.
 //!
 //! # Helper command line
 //!
 //! ```text
+//! displaystretch.exe --vdd-helper install
+//! displaystretch.exe --vdd-helper park
 //! displaystretch.exe --vdd-helper apply   --vdd-width 7680 --vdd-height 720
 //!                    --vdd-refresh 60 --vdd-gpu-hex <utf8-hex>
 //!                    [--vdd-protocol upstream|legacy|auto] [--vdd-result-hex <hex>]
@@ -112,22 +90,18 @@
 //! elevated, `4` configuration file error, `5` control-pipe error, `6` helper
 //! probe found VDD not ready.
 //!
-//! # What `probe()` does and does not do
-//!
-//! `probe()` checks (a) the config file, (b) the pipe with a short `PING`
-//! round trip, and (c) driver presence through the display class registry
-//! keys, the root-enumerated `Root\MttVDD` device, the UMDF driver file and
-//! the `MttVDD` service key. It never elevates and never prompts for UAC.
-//! `display_present` is left `false`: the engine fills it from display
-//! topology enumeration, which is deliberately not performed here.
+//! A parked adapter is available for A3/B without a live control pipe.
+
+mod device;
+mod session;
+pub use device::LICENSE as DRIVER_LICENSE;
+pub use session::ManagedDisplay;
 
 use std::ffi::{OsStr, c_void};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -137,27 +111,23 @@ use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
-    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, GENERIC_READ,
-    GENERIC_WRITE, GetLastError, HANDLE, HWND, WAIT_FAILED, WAIT_TIMEOUT,
+    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, HANDLE, HWND, WAIT_FAILED, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING,
 };
 use windows::Win32::System::Pipes::{PeekNamedPipe, WaitNamedPipeW};
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ, REG_VALUE_TYPE,
-    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
-};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, TerminateProcess, WaitForSingleObject,
+    GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 
 use crate::model::VddStatus;
 
@@ -259,7 +229,7 @@ pub const LEGACY_DISPLAY_COUNT_0: &str = "DISPLAY_COUNT:0";
 
 const HELPER_ACTION_APPLY: &str = "apply";
 
-const HELPER_USAGE: &str = "用法: displaystretch.exe --vdd-helper <apply|disable|probe> \
+const HELPER_USAGE: &str = "用法: displaystretch.exe --vdd-helper <install|park|apply|disable|probe> \
 [--vdd-width N --vdd-height N --vdd-refresh N --vdd-gpu-hex HEX] \
 [--vdd-protocol upstream|legacy|auto] [--vdd-result-hex HEX]";
 
@@ -276,10 +246,8 @@ const COMMAND_TOTAL_TIMEOUT: Duration = Duration::from_millis(15_000);
 /// 3 s; 750 ms is enough for the pipe handler to have fully disconnected and
 /// keeps the whole helper comfortably below its wait budget).
 const COMMAND_SETTLE_DELAY: Duration = Duration::from_millis(750);
-/// How long `enable_display`/`disable_display` wait for the elevated helper.
+/// Activation timeout after the Windows consent dialog.
 pub const HELPER_WAIT_TIMEOUT_MS: u32 = 90_000;
-/// Budget for the helper's best-effort `pnputil /restart-device` step.
-const DEVICE_RESTART_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // Request, validation, protocol
@@ -484,49 +452,72 @@ pub fn set_display_count_command(count: u32) -> String {
 // probe(): pipe PING + config file + driver presence (no elevation)
 // ---------------------------------------------------------------------------
 
-/// Probe VDD without elevating or prompting. Cheap (registry + file metadata +
-/// a short `PING`), safe to call from a background thread, never panics on an
-/// absent driver. `display_present` is left `false` for the engine to fill.
+/// No elevation. A pipe is expected only for a running adapter.
 pub fn probe() -> VddStatus {
-    let config_present = Path::new(VDD_CONFIG_PATH).is_file();
-    let ping = ping_pipe_on(VDD_PIPE_NAME);
-    let pipe_reachable = ping.reachable;
-    // A responsive pipe proves an installed, running VDD even if the
-    // registry/file heuristics miss a renamed fork.
-    let installed = pipe_reachable || detect_driver_installed();
-
-    let detail = if installed && pipe_reachable && config_present {
-        if ping.pong {
-            "VDD 控制管道可用（PING 收到 PONG），配置文件存在。".to_string()
-        } else {
-            "VDD 控制管道可用（PING 已被处理），配置文件存在。".to_string()
-        }
-    } else if installed && pipe_reachable {
-        format!("VDD 控制管道可用，但缺少配置文件 {VDD_CONFIG_PATH}。")
-    } else if installed && config_present {
-        format!(
-            "已检测到 VDD 驱动，但控制管道 {VDD_PIPE_NAME} 不可达（驱动可能已停止或尚未加载）。"
-        )
-    } else if installed {
-        format!(
-            "已检测到 VDD 驱动，但控制管道 {VDD_PIPE_NAME} 不可达，且缺少配置文件 {VDD_CONFIG_PATH}。"
-        )
-    } else {
-        format!(
-            "未检测到 Virtual Display Driver (MttVDD) 驱动或控制管道 {VDD_PIPE_NAME}。请先安装并启用上游 VDD。"
-        )
+    use device::State;
+    let mut status = VddStatus {
+        config_present: Path::new(VDD_CONFIG_PATH).is_file(),
+        config_path: VDD_CONFIG_PATH.into(),
+        pipe_name: VDD_PIPE_NAME.into(),
+        can_install: device::supports_package(),
+        ..Default::default()
     };
-
-    VddStatus {
-        installed,
-        pipe_reachable,
-        config_present,
-        config_path: VDD_CONFIG_PATH.to_string(),
-        pipe_name: VDD_PIPE_NAME.to_string(),
-        detail,
-        display_present: false,
-        probe_error: ping.error,
+    let state = match device::status() {
+        Ok(state) => state,
+        Err(e) => {
+            status.can_install = false;
+            status.detail = "无法确定 MttVDD 设备状态，请重新检测。".into();
+            status.probe_error = Some(format!("{e:#}"));
+            return status;
+        }
+    };
+    status.installed = matches!(
+        state,
+        Some(State::Running | State::Standby | State::Problem(_))
+    );
+    status.standby = state == Some(State::Standby);
+    if !status.installed {
+        status.detail = if !status.can_install {
+            "内置驱动仅支持原生 x64 Windows。".into()
+        } else if state.is_some() {
+            "检测到未绑定驱动的 MttVDD 设备，请完成安装。".into()
+        } else {
+            "尚未安装虚拟显示器驱动。A1 和 A2 可直接使用。".into()
+        };
+    } else if let Some(State::Problem(code)) = state {
+        status.detail =
+            format!("MttVDD 未正常启动（设备管理器代码 {code}）。请修复驱动或重启 Windows。");
+        status.probe_error = Some(status.detail.clone());
+    } else if !status.config_present {
+        status.detail = "缺少驱动配置，点击修复驱动可补齐默认配置。".into();
+    } else if let Err(e) = device::check_config() {
+        status.detail = "无法载入 vdd_settings.xml，请检查配置文件。".into();
+        status.probe_error = Some(format!("{e:#}"));
+    } else if status.standby {
+        if let Err(error) = device::check_standby_driver() {
+            status.detail = "已找到待机设备，但驱动文件不可用。".into();
+            status.probe_error = Some(format!("{error:#}"));
+        } else {
+            status.detail = "驱动已安装，虚拟屏已移除。开始 A3 或 B 输出时会自动启用。".into();
+        }
+    } else {
+        let ping = ping_pipe_on(VDD_PIPE_NAME);
+        status.pipe_reachable = ping.reachable;
+        status.probe_error = ping.error;
+        status.detail = if !ping.reachable {
+            "驱动未响应，请稍后重新检测或修复驱动。"
+        } else if ping.pong {
+            "驱动已运行，控制管道响应正常。"
+        } else {
+            "驱动已运行，控制管道可用。"
+        }
+        .into();
     }
+    if status.can_start() && !crate::platform::capture_wgc::capture_supported() {
+        status.can_install = false;
+        status.probe_error = Some("当前系统不支持 Windows 图形捕获，无法启动虚拟屏输出。".into());
+    }
+    status
 }
 
 /// Whether `C:\VirtualDisplayDriver` exists (used by the UI's "open config
@@ -557,113 +548,6 @@ pub fn is_process_elevated() -> bool {
         let _ = CloseHandle(token);
         ok && elevation.TokenIsElevated != 0
     }
-}
-
-/// Best-effort driver-presence detection. True when any of these is found:
-/// the UMDF driver DLL, the `MttVDD` service key, a display class entry whose
-/// identity names upstream VDD/MikeTheTech, or a root-enumerated display
-/// device with the same identity. Deliberately does **not** match generic
-/// "Virtual Display Adapter" strings, because unrelated products (Parsec,
-/// GameViewer, …) use them and speak different protocols.
-fn detect_driver_installed() -> bool {
-    if umdf_driver_file_present() {
-        return true;
-    }
-    if let Some(service) = registry_key_path_open(r"SYSTEM\CurrentControlSet\Services\MttVDD") {
-        let _ = unsafe { RegCloseKey(service) };
-        return true;
-    }
-
-    // Display class instances: HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-...}\NNNN
-    const DISPLAY_CLASS_KEY: &str =
-        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
-    if let Some(class) = registry_key_path_open(DISPLAY_CLASS_KEY) {
-        let mut found = false;
-        for subkey in reg_enum_subkeys(class) {
-            let Some(key) = reg_open_subkey(class, &subkey) else {
-                continue;
-            };
-            for value_name in ["DriverDesc", "ProviderName", "MatchingDeviceId", "InfPath"] {
-                if reg_query_sz(key, value_name).is_some_and(|v| is_vdd_identity(&v)) {
-                    found = true;
-                    break;
-                }
-            }
-            let _ = unsafe { RegCloseKey(key) };
-            if found {
-                break;
-            }
-        }
-        let _ = unsafe { RegCloseKey(class) };
-        if found {
-            return true;
-        }
-    }
-
-    // Root-enumerated devices, e.g. HKLM\SYSTEM\CurrentControlSet\Enum\Root\DISPLAY\0000
-    if let Some(root) = registry_key_path_open(r"SYSTEM\CurrentControlSet\Enum\Root") {
-        let mut found = false;
-        for top in reg_enum_subkeys(root) {
-            if !top.eq_ignore_ascii_case("DISPLAY") && !is_vdd_identity(&top) {
-                continue;
-            }
-            let Some(top_key) = reg_open_subkey(root, &top) else {
-                continue;
-            };
-            for instance in reg_enum_subkeys(top_key) {
-                let Some(inst_key) = reg_open_subkey(top_key, &instance) else {
-                    continue;
-                };
-                let hardware_ids = reg_query_multi_sz(inst_key, "HardwareID");
-                let desc = reg_query_sz(inst_key, "DeviceDesc").unwrap_or_default();
-                let manufacturer = reg_query_sz(inst_key, "Mfg").unwrap_or_default();
-                let _ = unsafe { RegCloseKey(inst_key) };
-                if hardware_ids.iter().any(|s| is_vdd_identity(s))
-                    || is_vdd_identity(&desc)
-                    || is_vdd_identity(&manufacturer)
-                {
-                    found = true;
-                    break;
-                }
-            }
-            let _ = unsafe { RegCloseKey(top_key) };
-            if found {
-                break;
-            }
-        }
-        let _ = unsafe { RegCloseKey(root) };
-        if found {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_vdd_identity(text: &str) -> bool {
-    let lower = text.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    if lower.contains("mttvdd") || lower.contains("mikethetech") {
-        return true;
-    }
-    // DeviceDesc is often `@oemNN.inf,%devicename%;Virtual Display Driver`.
-    let leaf = lower.rsplit(';').next().unwrap_or("").trim();
-    matches!(
-        leaf,
-        "virtual display driver" | "virtual display driver (hdr)" | "virtualdisplaydriver"
-    )
-}
-
-fn umdf_driver_file_present() -> bool {
-    let root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32")
-        .join("drivers")
-        .join("UMDF")
-        .join("MttVDD.dll")
-        .is_file()
 }
 
 // ---------------------------------------------------------------------------
@@ -1776,6 +1660,8 @@ fn send_pipe_commands(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HelperAction {
+    Install,
+    Park,
     Apply,
     Disable,
     Probe,
@@ -1786,6 +1672,7 @@ struct HelperInvocation {
     action: HelperAction,
     protocol: VddProtocol,
     request: Option<VddEnableRequest>,
+    session: Option<session::SessionId>,
     result_path: Option<PathBuf>,
 }
 
@@ -1913,16 +1800,18 @@ fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> std::result::Resul
 /// Parse everything after `--vdd-helper`. Pure function (no I/O, no
 /// elevation checks) so it can be unit-tested.
 fn parse_helper_invocation(rest: &[String]) -> std::result::Result<HelperInvocation, String> {
-    let action_raw = rest
-        .first()
-        .ok_or_else(|| "缺少 --vdd-helper 动作（apply / disable / probe）。".to_string())?;
+    let action_raw = rest.first().ok_or_else(|| {
+        "缺少 --vdd-helper 动作（install / park / apply / disable / probe）。".to_string()
+    })?;
     let action = match action_raw.trim().to_ascii_lowercase().as_str() {
         "apply" | "enable" => HelperAction::Apply,
         "disable" => HelperAction::Disable,
+        "install" => HelperAction::Install,
+        "park" => HelperAction::Park,
         "probe" => HelperAction::Probe,
         other => {
             return Err(format!(
-                "未知的 --vdd-helper 动作 {other:?}（支持 apply / disable / probe）。"
+                "未知的 --vdd-helper 动作 {other:?}（支持 install / park / apply / disable / probe）。"
             ));
         }
     };
@@ -1933,6 +1822,7 @@ fn parse_helper_invocation(rest: &[String]) -> std::result::Result<HelperInvocat
     let mut gpu_hex: Option<String> = None;
     let mut protocol_raw: Option<String> = None;
     let mut result_hex: Option<String> = None;
+    let mut session_id = None;
 
     let mut index = 1usize;
     while index < rest.len() {
@@ -1960,6 +1850,7 @@ fn parse_helper_invocation(rest: &[String]) -> std::result::Result<HelperInvocat
             "--vdd-gpu-hex" => set_once(&mut gpu_hex, value, flag)?,
             "--vdd-protocol" => set_once(&mut protocol_raw, value, flag)?,
             "--vdd-result-hex" => set_once(&mut result_hex, value, flag)?,
+            "--vdd-session" => set_once(&mut session_id, value, flag)?,
             other => return Err(format!("未知选项 {other}。")),
         }
         index += 1;
@@ -2009,8 +1900,16 @@ fn parse_helper_invocation(rest: &[String]) -> std::result::Result<HelperInvocat
         None
     };
 
+    let session = match session_id {
+        Some(value) if action == HelperAction::Apply => Some(
+            session::SessionId::parse(&value).ok_or_else(|| "虚拟屏会话标识无效。".to_string())?,
+        ),
+        Some(_) => return Err("只有 apply 支持 --vdd-session。".into()),
+        None => None,
+    };
     Ok(HelperInvocation {
         action,
+        session,
         protocol,
         request,
         result_path,
@@ -2043,260 +1942,16 @@ fn helper_parameters_for_apply(
     parts.join(" ")
 }
 
-fn helper_apply(request: &VddEnableRequest, protocol: VddProtocol) -> HelperOutcome {
-    let path = Path::new(VDD_CONFIG_PATH);
-    if protocol == VddProtocol::LegacyColon {
-        let ping = ping_pipe_on(VDD_PIPE_NAME);
-        if !ping.reachable {
-            return HelperOutcome::err(
-                HELPER_EXIT_PIPE,
-                format!(
-                    "VDD 控制管道不可达，未修改配置文件：{}",
-                    ping.error.unwrap_or_else(|| "PING 未完成".into())
-                ),
-            );
-        }
-    } else if !path.exists() {
-        return HelperOutcome::err(
-            HELPER_EXIT_CONFIG,
-            format!("找不到 VDD 配置文件 {}，未修改任何内容。", path.display()),
-        );
-    }
-
-    let applied = match apply_enable_config_file(path, request) {
-        Ok(applied) => applied,
-        Err(err) => return HelperOutcome::err(HELPER_EXIT_CONFIG, format!("{err:#}")),
-    };
-
-    // On upstream VDD 26.12.x, `loadSettings()` only runs during WDF
-    // `EvtDeviceAdd`, while pipe commands (`SETGPU`/`SETDISPLAYCOUNT`/
-    // `RELOAD_DRIVER`) invoke `ReloadDriver(hPipe)` which can stall or crash
-    // `WUDFHost.exe` and still does not reload `<resolutions>`. Restarting
-    // `Root\MttVDD` via `pnputil /restart-device` reloads the freshly written
-    // XML cleanly and even recovers a driver stuck in CM_PROB_FAILED_POST_START.
-    if protocol == VddProtocol::Upstream {
-        let restart = restart_vdd_device_best_effort();
-        if restart.succeeded {
-            let mut message = format!(
-                "VDD 配置已应用：{}×{} @ {} Hz，GPU「{}」；配置文件 {}。",
-                request.width,
-                request.height,
-                request.refresh_hz,
-                request.gpu_friendly_name,
-                path.display()
-            );
-            match &applied.backup {
-                Some(backup) => message.push_str(&format!("原文件已备份到 {}。", backup.display())),
-                None => message.push_str("配置内容未变化，未重写 XML。"),
-            }
-            message.push(' ');
-            message.push_str(&restart.note);
-            return HelperOutcome::ok(message);
-        }
-        log::warn!(
-            "VDD: pnputil 重启设备未成功（{}），回退通过命名管道发送重载命令",
-            restart.note
-        );
-    }
-
-    let commands = protocol.enable_commands(request);
-    match send_pipe_commands(
+fn apply_legacy_commands(request: &VddEnableRequest) -> Result<String> {
+    let commands = VddProtocol::LegacyColon.enable_commands(request);
+    send_pipe_commands(
         &commands,
         COMMAND_CONNECT_WINDOW,
         COMMAND_TOTAL_TIMEOUT,
         COMMAND_SETTLE_DELAY,
-    ) {
-        Ok(()) => {
-            let mut message = format!(
-                "VDD 配置已应用：{}×{} @ {} Hz，GPU「{}」；配置文件 {}。",
-                request.width,
-                request.height,
-                request.refresh_hz,
-                request.gpu_friendly_name,
-                path.display()
-            );
-            match &applied.backup {
-                Some(backup) => message.push_str(&format!("原文件已备份到 {}。", backup.display())),
-                None => message.push_str("配置内容未变化，未重写 XML。"),
-            }
-            if !commands.iter().any(|c| c.starts_with("SETGPU")) {
-                message.push_str(
-                    "GPU 名称超过管道 SETGPU 命令长度上限，已跳过该命令（XML 中已直接写入）。",
-                );
-            }
-            if protocol == VddProtocol::LegacyColon {
-                message.push_str("（使用旧版冒号兼容命令集，未在上游驱动上验证。）");
-                let restart = restart_vdd_device_best_effort();
-                message.push(' ');
-                message.push_str(&restart.note);
-            }
-            HelperOutcome::ok(message)
-        }
-        Err((command, err)) => HelperOutcome::err(
-            HELPER_EXIT_PIPE,
-            format!(
-                "配置文件 {} 已写入，但随后的管道命令 `{command}` 失败：{err}。上游驱动可能要在重启设备或下次启动时才读取新配置。",
-                path.display()
-            ),
-        ),
-    }
-}
-
-#[derive(Debug, Clone)]
-struct DeviceRestartResult {
-    succeeded: bool,
-    note: String,
-}
-
-/// Restart the root-enumerated VDD device (`Root\MttVDD`) through the
-/// official Control app's approach (`Get-PnpDevice` → `pnputil
-/// /restart-device`) so the driver runs `loadSettings()` again and picks up
-/// the XML we just wrote. Runs only in the already-elevated helper, is bounded
-/// by [`DEVICE_RESTART_TIMEOUT`], and **never fails the helper** when pipe
-/// commands succeeded; when pipe reload stalled after XML write, `succeeded`
-/// tells `helper_apply` whether the driver was cleanly restarted.
-fn restart_vdd_device_best_effort() -> DeviceRestartResult {
-    // No double quotes in the script (it is passed as one -Command argument).
-    // The instance id is read from Get-PnpDevice and passed as one PowerShell
-    // variable token; nothing from the environment/user is interpolated.
-    const SCRIPT: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
-$dev = Get-PnpDevice -PresentOnly | Where-Object { $_.HardwareID -contains 'Root\MttVDD' } | Select-Object -First 1
-if ($null -eq $dev -or -not $dev.InstanceId) { Write-Output 'VDD_RESTART_NOT_FOUND'; exit 10 }
-& pnputil.exe /restart-device $dev.InstanceId | Out-Null
-if ($LASTEXITCODE -ne 0) { Write-Output ('VDD_RESTART_FAILED ' + $LASTEXITCODE); exit 11 }
-Write-Output ('VDD_RESTART_OK ' + $dev.InstanceId)
-exit 0"#;
-
-    let mut command = Command::new("powershell.exe");
-    command.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        SCRIPT,
-    ]);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // CREATE_NO_WINDOW: avoid flashing a console from the hidden helper.
-    command.creation_flags(0x0800_0000);
-
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            log::warn!("VDD: 无法启动 PowerShell 重启设备：{err}");
-            return DeviceRestartResult {
-                succeeded: false,
-                note: format!(
-                    "未能自动重启 VDD 设备（无法启动 PowerShell：{err}）；若新分辨率未生效，请手动重新启用 Root\\MttVDD 设备。"
-                ),
-            };
-        }
-    };
-
-    let deadline = Instant::now() + DEVICE_RESTART_TIMEOUT;
-    let finished = loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break true,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break false;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(err) => {
-                log::warn!("VDD: 等待设备重启时出错：{err}");
-                let _ = child.kill();
-                let _ = child.wait();
-                return DeviceRestartResult {
-                    succeeded: false,
-                    note: format!(
-                        "未能确认 VDD 设备重启结果（等待 PowerShell 时出错：{err}）；请检查显示是否已出现。"
-                    ),
-                };
-            }
-        }
-    };
-    if !finished {
-        log::warn!(
-            "VDD: 自动重启 VDD 设备超时（{} 秒）",
-            DEVICE_RESTART_TIMEOUT.as_secs()
-        );
-        return DeviceRestartResult {
-            succeeded: false,
-            note: format!(
-                "自动重启 VDD 设备超时（{} 秒）；若新分辨率未生效请手动重启设备。",
-                DEVICE_RESTART_TIMEOUT.as_secs()
-            ),
-        };
-    }
-
-    let output = match child.wait_with_output() {
-        Ok(output) => output,
-        Err(err) => {
-            log::warn!("VDD: 读取设备重启输出失败：{err}");
-            return DeviceRestartResult {
-                succeeded: false,
-                note: "已尝试重启 VDD 设备，但无法读取其结果；请检查显示是否已出现。".to_string(),
-            };
-        }
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let code = output.status.code();
-    if output.status.success() && stdout.contains("VDD_RESTART_OK") {
-        let detail = stdout
-            .lines()
-            .find(|line| line.contains("VDD_RESTART_OK"))
-            .unwrap_or("VDD_RESTART_OK")
-            .trim_start_matches("VDD_RESTART_OK")
-            .trim();
-        log::info!("VDD: 设备已重启 {detail}");
-        let note = if detail.is_empty() {
-            "已通过 pnputil 重启 VDD 设备，新配置应已生效。".to_string()
-        } else {
-            format!("已通过 pnputil 重启 VDD 设备 {detail}，新配置应已生效。")
-        };
-        DeviceRestartResult {
-            succeeded: true,
-            note,
-        }
-    } else if code == Some(10) || stdout.contains("VDD_RESTART_NOT_FOUND") {
-        log::warn!("VDD: 未找到 Root\\MttVDD 设备实例，跳过自动重启");
-        DeviceRestartResult {
-            succeeded: false,
-            note: "未找到 Root\\MttVDD 设备实例，未执行自动重启；若新分辨率未生效，请手动重新启用 VDD 设备。"
-                .to_string(),
-        }
-    } else if code == Some(11) || stdout.contains("VDD_RESTART_FAILED") {
-        let pnputil_code = stdout
-            .lines()
-            .find(|line| line.contains("VDD_RESTART_FAILED"))
-            .and_then(|line| line.split_whitespace().last())
-            .unwrap_or("未知");
-        log::warn!("VDD: pnputil /restart-device 失败，退出码 {pnputil_code}");
-        DeviceRestartResult {
-            succeeded: false,
-            note: format!(
-                "自动重启 VDD 设备失败（pnputil 退出码 {pnputil_code}）；若新分辨率未生效，请手动重启设备。"
-            ),
-        }
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        log::warn!(
-            "VDD: 自动重启设备结果不明确（PowerShell 退出码 {:?}）：{}",
-            code,
-            stderr.trim()
-        );
-        DeviceRestartResult {
-            succeeded: false,
-            note: "已尝试自动重启 VDD 设备，但未确认成功；若新分辨率未生效，请手动重启设备。"
-                .to_string(),
-        }
-    }
+    )
+    .map_err(|(cmd, e)| anyhow!("旧版 VDD 命令 {cmd} 失败，{e}"))?;
+    Ok("已启用旧版虚拟屏。".into())
 }
 
 fn helper_disable(protocol: VddProtocol) -> HelperOutcome {
@@ -2349,10 +2004,15 @@ fn helper_disable(protocol: VddProtocol) -> HelperOutcome {
 }
 
 fn helper_probe() -> HelperOutcome {
-    let status = probe();
+    let mut status = probe();
+    status.display_present = crate::platform::display_topo::enumerate_displays()
+        .iter()
+        .any(|d| d.is_vdd);
     let mut message = format!(
-        "installed={}\npipe_reachable={}\nconfig_present={}\ndisplay_present={}\nconfig_path={}\npipe_name={}\ndetail={}",
+        "installed={}\nstandby={}\navailable={}\npipe_reachable={}\nconfig_present={}\ndisplay_present={}\nconfig_path={}\npipe_name={}\ndetail={}",
         status.installed,
+        status.standby,
+        status.can_start(),
         status.pipe_reachable,
         status.config_present,
         status.display_present,
@@ -2364,7 +2024,7 @@ fn helper_probe() -> HelperOutcome {
         message.push_str(&format!("\nprobe_error={error}"));
     }
     HelperOutcome {
-        code: if status.ready() {
+        code: if status.can_start() {
             HELPER_EXIT_OK
         } else {
             HELPER_EXIT_NOT_READY
@@ -2374,45 +2034,58 @@ fn helper_probe() -> HelperOutcome {
 }
 
 fn execute_helper(invocation: HelperInvocation) -> HelperOutcome {
-    match invocation.action {
-        HelperAction::Probe => helper_probe(),
+    if invocation.action == HelperAction::Probe {
+        return helper_probe();
+    }
+    if !is_process_elevated() {
+        return HelperOutcome::err(
+            HELPER_EXIT_NOT_ELEVATED,
+            "VDD 助手需要管理员权限，未作更改。",
+        );
+    }
+    let _lock = match session::DeviceLock::acquire() {
+        Ok(lock) => lock,
+        Err(e) => return HelperOutcome::err(HELPER_EXIT_FAILED, format!("{e:#}")),
+    };
+    let result = match invocation.action {
+        HelperAction::Probe => unreachable!(),
+        HelperAction::Install => device::install(),
+        HelperAction::Park => device::park().map(|_| "虚拟屏已移除，已保留驱动。".to_owned()),
         HelperAction::Apply => {
-            if !is_process_elevated() {
-                return HelperOutcome::err(
-                    HELPER_EXIT_NOT_ELEVATED,
-                    "VDD 提权助手未以管理员身份运行（需要 UAC 提升后的令牌），未修改任何内容。",
-                );
-            }
             let Some(request) = invocation.request.as_ref() else {
-                return HelperOutcome::err(
-                    HELPER_EXIT_INVALID_ARGS,
-                    "内部错误：apply 缺少已解析的请求。",
-                );
+                return HelperOutcome::err(HELPER_EXIT_INVALID_ARGS, "缺少虚拟屏参数。");
             };
-            // Re-validate regardless of what the parser already checked.
             if let Err(message) = validate_enable_request(request) {
-                return HelperOutcome::err(
-                    HELPER_EXIT_INVALID_ARGS,
-                    format!("参数校验失败：{message}"),
-                );
+                return HelperOutcome::err(HELPER_EXIT_INVALID_ARGS, message);
             }
-            helper_apply(request, invocation.protocol.resolve())
-        }
-        HelperAction::Disable => {
-            if !is_process_elevated() {
-                return HelperOutcome::err(
-                    HELPER_EXIT_NOT_ELEVATED,
-                    "VDD 提权助手未以管理员身份运行（需要 UAC 提升后的令牌），未修改任何内容。",
-                );
+            if let Some(session) = invocation.session {
+                session.run(request)
+            } else {
+                device::activate(request).and_then(|()| {
+                    if invocation.protocol.resolve() == VddProtocol::LegacyColon {
+                        apply_legacy_commands(request)
+                    } else {
+                        Ok("虚拟屏已启用。".to_owned())
+                    }
+                })
             }
-            helper_disable(invocation.protocol.resolve())
         }
+        HelperAction::Disable if invocation.protocol.resolve() == VddProtocol::LegacyColon => {
+            return helper_disable(invocation.protocol.resolve());
+        }
+        HelperAction::Disable => device::park().map(|_| "虚拟屏已移除。".to_owned()),
+    };
+    match result {
+        Ok(message) => HelperOutcome::ok(message),
+        Err(e) => HelperOutcome::err(HELPER_EXIT_FAILED, format!("{e:#}")),
     }
 }
 
 fn write_helper_result(path: Option<&Path>, message: &str) {
     if let Some(path) = path {
-        let _ = fs::write(path, format!("{message}\n"));
+        if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(path) {
+            let _ = writeln!(file, "{message}");
+        }
     }
 }
 
@@ -2480,17 +2153,7 @@ fn new_helper_result_path() -> PathBuf {
     ))
 }
 
-/// Launch `displaystretch.exe <parameters>` elevated, wait for it, and return
-/// its exit code plus the helper's result message (read from `result_path`,
-/// which is removed afterwards).
-///
-/// Errors: UAC cancel is reported as `用户取消了 UAC 提权...`; timeouts
-/// terminate the helper and say so; everything else includes the Win32 code.
-fn launch_elevated_helper(
-    parameters: &str,
-    result_path: &Path,
-    timeout_ms: u32,
-) -> Result<(u32, Option<String>)> {
+fn spawn_elevated_helper(parameters: &str) -> Result<HANDLE> {
     let exe =
         std::env::current_exe().context("无法获取当前可执行文件路径，不能启动 VDD 提权助手")?;
     let exe_w = wide_os_str(exe.as_os_str());
@@ -2508,7 +2171,6 @@ fn launch_elevated_helper(
 
     if let Err(err) = unsafe { ShellExecuteExW(&mut info) } {
         let code = win32_error_code(&err);
-        let _ = fs::remove_file(result_path);
         if code == ERROR_CANCELLED.0 {
             bail!("用户取消了 UAC 提权，未对 VDD 做任何修改。");
         }
@@ -2518,36 +2180,68 @@ fn launch_elevated_helper(
         );
     }
     if info.hProcess.is_invalid() {
-        let _ = fs::remove_file(result_path);
         bail!("ShellExecuteExW 未返回 VDD 提权助手进程句柄（可能被安全软件拦截）。");
     }
 
-    let wait = unsafe { WaitForSingleObject(info.hProcess, timeout_ms) };
-    if wait == WAIT_TIMEOUT {
-        let _ = unsafe { TerminateProcess(info.hProcess, 1) };
-        let _ = unsafe { CloseHandle(info.hProcess) };
-        let _ = fs::remove_file(result_path);
-        bail!(
-            "等待 VDD 提权助手超时（{} 秒），已终止助手进程；VDD 配置可能已部分更新，请重新检测 VDD 状态。",
-            timeout_ms / 1000
-        );
-    }
-    if wait == WAIT_FAILED {
-        let _ = unsafe { CloseHandle(info.hProcess) };
-        let _ = fs::remove_file(result_path);
-        bail!("等待 VDD 提权助手进程失败（WaitForSingleObject 返回 WAIT_FAILED）。");
-    }
-    let mut exit_code = 0u32;
-    let exit_result = unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) };
-    let _ = unsafe { CloseHandle(info.hProcess) };
-    exit_result.context("读取 VDD 提权助手退出码失败")?;
+    Ok(info.hProcess)
+}
 
-    let message = fs::read_to_string(result_path)
+fn take_result(path: &Path) -> Option<String> {
+    let message = fs::read_to_string(path)
         .ok()
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty());
-    let _ = fs::remove_file(result_path);
-    Ok((exit_code, message))
+    let _ = fs::remove_file(path);
+    message
+}
+
+fn launch_elevated_helper(
+    parameters: &str,
+    result_path: &Path,
+    timeout_ms: u32,
+) -> Result<(u32, Option<String>)> {
+    let child = spawn_elevated_helper(parameters)?;
+    let wait = unsafe { WaitForSingleObject(child, timeout_ms) };
+    let mut code = 0;
+    let result = unsafe { GetExitCodeProcess(child, &mut code) };
+    let _ = unsafe { CloseHandle(child) };
+    // Killing SetupAPI midway can leave a partially registered device.
+    if wait == WAIT_TIMEOUT {
+        bail!("等待 VDD 助手超时，系统可能仍在处理驱动，请稍后重新检测。");
+    }
+    if wait == WAIT_FAILED {
+        bail!("等待 VDD 助手进程失败。")
+    }
+    result.context("读取 VDD 助手退出码失败")?;
+    Ok((code, take_result(result_path)))
+}
+
+fn driver_action(action: &str, label: &str) -> Result<String> {
+    let path = new_helper_result_path();
+    let hex = hex_encode(path.to_str().context("VDD 临时路径无效")?.as_bytes());
+    let params = format!("{VDD_HELPER_FLAG} {action} --vdd-result-hex {hex}");
+    let (code, detail) = launch_elevated_helper(&params, &path, 180_000)?;
+    if code != 0 {
+        bail!(
+            "{}",
+            describe_helper_failure(code, detail.as_deref(), label)
+        )
+    }
+    Ok(detail.unwrap_or_else(|| format!("{label}完成，请查看最新检测结果。")))
+}
+
+pub fn install_driver() -> Result<String> {
+    driver_action("install", "安装驱动")
+}
+
+pub fn park_display() -> Result<String> {
+    if matches!(
+        device::status()?,
+        None | Some(device::State::Standby | device::State::Unbound)
+    ) {
+        return Ok("当前没有需要移除的虚拟屏。".into());
+    }
+    driver_action("park", "移除虚拟屏")
 }
 
 fn describe_helper_failure(code: u32, detail: Option<&str>, action: &str) -> String {
@@ -2577,10 +2271,8 @@ fn not_ready_error(status: &VddStatus) -> anyhow::Error {
 
 /// Enable one virtual display with the requested mode and GPU binding.
 ///
-/// Validate → [`probe`] → if ready, run the elevated helper (same exe,
-/// `--vdd-helper apply ...`). Does not prompt for UAC when VDD is absent or
-/// not ready. The helper persists the XML and sends the pipe commands; this
-/// function returns its exit code mapped to a readable Chinese error.
+/// Validate the request and probe before asking for elevation. The helper
+/// loads the requested configuration and wakes a parked device if necessary.
 pub fn enable_display(request: &VddEnableRequest) -> Result<()> {
     enable_display_with_protocol(request, effective_protocol())
 }
@@ -2594,7 +2286,7 @@ pub fn enable_display_with_protocol(
     let protocol = protocol.resolve();
     validate_enable_request(request).map_err(|message| anyhow!("VDD 参数无效：{message}"))?;
     let status = probe();
-    if !status.ready() {
+    if !status.can_start() {
         return Err(not_ready_error(&status));
     }
 
@@ -2624,24 +2316,8 @@ pub fn enable_display_with_protocol(
     }
 }
 
-/// Turn the VDD display count off by sending the close command directly over
-/// the unelevated pipe (upstream: `SETDISPLAYCOUNT 0` + `RELOAD_DRIVER`;
-/// legacy: `DISPLAY_COUNT:0` + `RELOAD_DRIVER`). This function **never**
-/// prompts for UAC and never disables the device itself — the upstream pipe is
-/// world-writable, and a UAC prompt to "turn off" a display would be hostile.
-///
-/// * Pipe handles the commands → `Ok(())`. The result means the driver
-///   accepted and completed the command, not that a topology check was done.
-///   Upstream source caveats apply (see module docs: `<count>0</count>` is
-///   clamped to 1 by some/all upstream loaders, and a running driver may need
-///   a device restart to forget its in-memory display count).
-/// * No VDD driver installed at all → `Ok(())` (nothing to turn off;
-///   idempotent, no UAC).
-/// * Driver detected but pipe unreachable → `Err("VDD 未就绪：…")`, without
-///   prompting: elevation cannot make an absent pipe appear.
-/// * Access denied / pipe busy / command failed or timed out → `Err` with the
-///   transport detail. The elevated helper's `disable` action is still
-///   available for explicit/manual use, but this function does not launch it.
+/// Park the adapter using Windows PnP. Only the optional legacy protocol
+/// uses the old display-count command.
 pub fn disable_display() -> Result<()> {
     disable_display_with_protocol(effective_protocol())
 }
@@ -2649,6 +2325,9 @@ pub fn disable_display() -> Result<()> {
 /// Like [`disable_display`] but with an explicit command dialect.
 pub fn disable_display_with_protocol(protocol: VddProtocol) -> Result<()> {
     let protocol = protocol.resolve();
+    if protocol == VddProtocol::Upstream {
+        return park_display().map(|_| ());
+    }
     let commands = protocol.disable_commands();
     match send_pipe_commands(
         &commands,
@@ -2664,7 +2343,10 @@ pub fn disable_display_with_protocol(protocol: VddProtocol) -> Result<()> {
             Ok(())
         }
         Err((_command, PipeError::Connect { win32, message })) => {
-            if !detect_driver_installed() {
+            if matches!(
+                device::status()?,
+                None | Some(device::State::Standby | device::State::Unbound)
+            ) {
                 // VDD 未安装：没有可关闭的虚拟显示器，保持幂等且不弹 UAC。
                 return Ok(());
             }
@@ -2685,132 +2367,6 @@ pub fn disable_display_with_protocol(protocol: VddProtocol) -> Result<()> {
             ))
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Small registry helpers
-// ---------------------------------------------------------------------------
-
-fn registry_key_path_open(path: &str) -> Option<HKEY> {
-    let wide = wide_str(path);
-    let mut key = HKEY::default();
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(wide.as_ptr()),
-            Some(0),
-            KEY_READ,
-            &mut key,
-        )
-    };
-    (status == ERROR_SUCCESS).then_some(key)
-}
-
-fn reg_open_subkey(parent: HKEY, subkey: &str) -> Option<HKEY> {
-    let wide = wide_str(subkey);
-    let mut key = HKEY::default();
-    let status =
-        unsafe { RegOpenKeyExW(parent, PCWSTR(wide.as_ptr()), Some(0), KEY_READ, &mut key) };
-    (status == ERROR_SUCCESS).then_some(key)
-}
-
-fn reg_enum_subkeys(key: HKEY) -> Vec<String> {
-    let mut out = Vec::new();
-    for index in 0u32..4096 {
-        let mut buffer = [0u16; 256];
-        let mut length = buffer.len() as u32;
-        let status = unsafe {
-            RegEnumKeyExW(
-                key,
-                index,
-                Some(PWSTR(buffer.as_mut_ptr())),
-                &mut length,
-                None,
-                None,
-                None,
-                None,
-            )
-        };
-        if status == ERROR_SUCCESS {
-            out.push(String::from_utf16_lossy(&buffer[..length as usize]));
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn reg_query_raw(key: HKEY, value_name: &str) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
-    let name_w = wide_str(value_name);
-    let mut kind = REG_VALUE_TYPE(0);
-    let mut size = 0u32;
-    let status = unsafe {
-        RegQueryValueExW(
-            key,
-            PCWSTR(name_w.as_ptr()),
-            None,
-            Some(&mut kind),
-            None,
-            Some(&mut size),
-        )
-    };
-    if status != ERROR_SUCCESS || size == 0 {
-        return None;
-    }
-    let mut data = vec![0u8; size as usize];
-    let status = unsafe {
-        RegQueryValueExW(
-            key,
-            PCWSTR(name_w.as_ptr()),
-            None,
-            Some(&mut kind),
-            Some(data.as_mut_ptr()),
-            Some(&mut size),
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return None;
-    }
-    data.truncate(size as usize);
-    Some((kind, data))
-}
-
-fn reg_query_sz(key: HKEY, value_name: &str) -> Option<String> {
-    let (kind, data) = reg_query_raw(key, value_name)?;
-    if kind != REG_SZ && kind != REG_EXPAND_SZ {
-        return None;
-    }
-    let units: Vec<u16> = data
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .take_while(|unit| *unit != 0)
-        .collect();
-    Some(String::from_utf16_lossy(&units))
-}
-
-fn reg_query_multi_sz(key: HKEY, value_name: &str) -> Vec<String> {
-    let Some((kind, data)) = reg_query_raw(key, value_name) else {
-        return Vec::new();
-    };
-    if kind != REG_MULTI_SZ {
-        return Vec::new();
-    }
-    let units: Vec<u16> = data
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    for end in 0..=units.len() {
-        if end == units.len() || units[end] == 0 {
-            if end == start {
-                break;
-            }
-            out.push(String::from_utf16_lossy(&units[start..end]));
-            start = end + 1;
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -3514,6 +3070,28 @@ mod tests {
     }
 
     // ----- helper argument parsing -------------------------------------------
+
+    #[test]
+    fn install_and_park_accept_no_external_packages_or_session_ids() {
+        for (action, expected) in [
+            ("install", HelperAction::Install),
+            ("park", HelperAction::Park),
+        ] {
+            let parsed = parse_helper_invocation(&[action.into()]).unwrap();
+            assert_eq!(parsed.action, expected);
+            assert!(parsed.request.is_none());
+            assert!(parsed.session.is_none());
+            for (key, value) in [
+                ("--inf", "external.inf"),
+                ("--vdd-session", "42-123"),
+                ("--vdd-width", "1920"),
+            ] {
+                assert!(
+                    parse_helper_invocation(&[action.into(), key.into(), value.into()]).is_err()
+                );
+            }
+        }
+    }
 
     #[test]
     fn helper_parameters_roundtrip_through_parser() {

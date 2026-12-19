@@ -1,0 +1,2 @@
+# Preserve the exact driver package bytes, including the UTF-16 INF.
+assets/vdd/x64/* -text

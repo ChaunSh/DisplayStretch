@@ -301,7 +301,8 @@ fn run_diagnose(output: Option<&Path>) -> i32 {
     let connected = display_topo::connected_displays();
     let automatic = displaystretch::model::AppSettings::default();
     let windows = display_topo::list_capture_windows();
-    let vdd = vdd_bridge::probe();
+    let mut vdd = vdd_bridge::probe();
+    vdd.display_present = displays.iter().any(|d| d.is_vdd);
     let report = json!({
         "application": APP_NAME,
         "version": VERSION,
@@ -326,6 +327,9 @@ fn run_diagnose(output: Option<&Path>) -> i32 {
             "pipe_reachable": vdd.pipe_reachable,
             "config_present": vdd.config_present,
             "ready": vdd.ready(),
+            "standby": vdd.standby,
+            "available": vdd.can_start(),
+            "can_install": vdd.can_install,
             "config_path": vdd.config_path,
             "pipe_name": vdd.pipe_name,
             "detail": vdd.detail,

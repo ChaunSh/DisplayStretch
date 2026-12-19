@@ -6,9 +6,9 @@ DisplayStretch 从屏幕、指定窗口或 VDD 虚拟扩展屏实时捕获画面
 
 目标平台：Windows 10 2004+ / Windows 11 x64（HDR 需要 Windows 11 23H2+ 与支持 HDR 的目标显示器；本机为 Windows 11 x64，已验证 scRGB FP16 输出）。
 
-## 安装和方向检查 · 0.2.0
+## 安装和方向检查 · 0.3.0
 
-请先从系统托盘退出旧版，再运行 `dist\DisplayStretch-0.2.0-windows-x64-Setup.exe`。安装程序只安装当前用户的应用，卸载保留配置。A1 和 A2 无需驱动，A3 和 B 另需 VDD。
+请先从系统托盘退出旧版，再运行 `dist\DisplayStretch-0.3.0-windows-x64-Setup.exe`。安装程序只安装当前用户的应用，卸载保留配置。A1 和 A2 无需驱动。A3 和 B 所需的 x64 驱动已内置，可在“驱动与高级设置”中点击“一键安装驱动”。
 
 1. **输出控制**左侧显示信号源，右侧显示目标屏当前桌面。开始输出后，右侧可看到 Windows 实际送往目标屏的画面。LED 视频处理器后续做的拉伸和裁切仍需在现场观察。
 2. **A1 屏幕镜像**优先选择笔记本内置屏，即使外接显示器是 Windows 主屏。没有内置屏时优先使用物理主屏。只有一个可用的外接目标时自动选择，多台时请用右侧下拉菜单指定。手动选择可随时切回自动，A1 禁止重复选择同一块屏幕。可点“识别屏幕”核对活动屏编号。
@@ -70,7 +70,7 @@ cargo test
 cargo build --release
 # 输出主程序 target\release\displaystretch.exe
 
-# 需要 Inno Setup 6。-Verify 会在 target 下解压并比对主程序和许可证的 SHA-256。
+# 需要 Inno Setup 6。-Verify 会在 target 下解压，核对主程序、内置驱动和两份许可证。
 .\scripts\package.ps1 -Verify
 # 安装包和 .sha256 校验文件位于 dist 目录
 ```
@@ -101,8 +101,8 @@ target\release\displaystretch.exe --version
 ### 权限模型
 
 - 主程序及控制面板清单为 **`asInvoker` / `uiAccess=false`**（见 `assets/displaystretch.exe.manifest`），永不请求常驻管理员权限。
-- 只有用户开始 A3/B 且 VDD 已就绪时，才通过 `ShellExecuteExW("runas")` 启动同 exe 的 `--vdd-helper apply ...` 子命令写 `C:\VirtualDisplayDriver\vdd_settings.xml`。
-- 普通启动、A1/A2、校准、停止、退出均不弹 UAC。退出时关闭虚拟屏只走已开放的命名管道，不自动提权。
+- 安装或修复驱动、手动移除虚拟屏和按需启用 A3 / B 时，Windows 会请求管理员授权。自动移除开启时，助手在本次输出结束后停用设备并退出。
+- 启动应用、查看驱动状态、使用 A1 / A2 和校准均无需管理员权限。
 
 ## 4. 界面与交互
 
@@ -173,29 +173,13 @@ target\release\displaystretch.exe --version
 - 每帧重建捕获 SRV；WGC 窗口尺寸变化由捕获层重建帧池；`CreateFreeThreaded` 帧池 + 拉取最新帧。
 - 2 秒没有收到捕获帧时提示“捕获尚未产生画面”（窗口遮挡、受保护内容等）；不把它误报为正常画面。
 - 配置损坏/解析错误：内存回退默认并把警告显示在界面/日志；**加载过程不写磁盘**；首次后续保存前把损坏原文归档为 `*.invalid-<unix_ms>.json`，不丢失原文件。数值越界只在内存钳制并警告，原文件不动。
-- VDD 未安装/UAC 取消/管道失败：明确错误、A1/A2 仍可用；A3/B 启动失败后回滚本次新启用的 VDD。逃生热键、故障、模式切换时也会尝试关闭虚拟屏；正常用户停止/退出遵守“停止/退出时禁用虚拟屏”选项。
+- VDD 未安装/UAC 取消/管道失败：明确错误、A1/A2 仍可用；A3/B 启动失败后回滚本次新启用的 VDD。逃生热键、故障、模式切换时也会尝试关闭虚拟屏；正常停止和退出遵守“非活动时从 Windows 显示设置移除虚拟屏”选项。
 
 ## 8. VDD 虚拟显示器与安装
 
-> **本机已安装并实测官方签名版 Virtual-Display-Driver `26.12.3.103`**（由用户授权从本地官方 Driver-Only 包安装，不随本仓库分发）：A3（`1920×1080@60`）、模式 B（`2592×1080@60`）、真实 UAC 提权 helper 写入与设备重启、用户态扩展附加与无残留分离均已实机跑通；PowerPoint 演讲者视图待实机配合 PowerPoint 验证。详细安装步骤、官方协议、helper 参数和驱动版本注意事项见 **[docs/VDD.md](docs/VDD.md)**。
+在“驱动与高级设置”中点击“一键安装驱动”，按 Windows 提示授权。程序内置 MttVDD 26.12.3.103 x64，安装时无需下载。已安装的设备可以直接检测，异常时可尝试修复。
 
-概要：
-
-1. 从 [VirtualDrivers/Virtual-Display-Driver 官方 Releases](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) 安装已签名 x64 驱动（控制 App 的 “Download & install” 或 Driver-Only ZIP 的 README/Device Manager 步骤；安装需要管理员并可能要求重启/重新登录，按官方安装指引）。
-2. 确认 `C:\VirtualDisplayDriver\vdd_settings.xml` 存在，且命名管道 `\\.\pipe\MTTVirtualDisplayPipe` 可达。DisplayStretch 的“驱动与高级设置 → 重新探测 VDD”只提供检测/入口，不会替你下载或静默安装驱动。
-3. 在 DisplayStretch 中选择模式 A3 或 B，确认输出目标。
-   - 若当前拓扑或已加载的 VDD 驱动已提供所需的精确分辨率/刷新率且 `vdd_settings.xml` 的 GPU 已匹配，DisplayStretch 直接通过用户态 `ChangeDisplaySettingsExW` 将 VDD 虚拟屏作为**独立扩展显示器**附加（永不使用复制模式），**无需弹 UAC**、秒级启动；
-   - 若需要切换新分辨率（如模式 B 宽幅 `2592×1080`）或重新绑定 GPU，程序通过 `ShellExecuteExW("runas")` 启动提权 helper 原子写入受管 XML 段（`monitors.count=1`、`gpu.friendlyname`、单个 `<resolution>`），并优先通过 `Get-PnpDevice` + `pnputil /restart-device` 重启 `Root\MttVDD` 使驱动 cleanly 重载 XML，随后自动扩展附加虚拟屏并重试 WGC 启动（应对驱动重启后 DWM 短暂 `E_INVALIDARG` 窗口）。
-4. 停止/退出/逃生热键时，若启用了“关闭输出时禁用虚拟屏”，程序优先通过用户态 `ChangeDisplaySettingsExW` 将 VDD 虚拟屏从 Windows 桌面分离（**实机验证 `vdd_remaining=0`，无幽灵副屏残留**，且避免触发上游 26.12.x 的 `RELOAD_DRIVER` UMDF 崩溃）。
-5. 桥接层按官方当前上游实现；旧式 `DISPLAY_COUNT:n` 命令集是显式环境变量选择的兼容模式（`DISPLAYSTRETCH_VDD_PROTOCOL=legacy`），**未在官方驱动上验证**。
-
-### 上游 VDD 26.12.3 实机验证发现与适配
-
-在真实 VDD `26.12.3.103` 上实机测试并修复的关键行为差异（详见 [docs/VDD.md](docs/VDD.md)）：
-
-- **`loadSettings()` 与 `RELOAD_DRIVER` 崩溃**：实机证实上游 `ReloadDriver(HANDLE hPipe)` 存在 UMDF 崩溃（多次触发后 `ROOT\DISPLAY\0002` 会进入 `CM_PROB_FAILED_POST_START`）或管道超时（25 s），且不重新读取 `<resolutions>`。因此上游模式下 `helper_apply` 写完 XML 后优先用 `pnputil /restart-device` 干净重启设备（同时可自动恢复异常状态的设备），不再盲目连发三次重载管道命令。
-- **关闭虚拟屏与幽灵副屏**：上游 XML 加载器把 `<count>0</count>` 当作 1，`SETDISPLAYCOUNT 0` 不会移除显示器。DisplayStretch 改用用户态 `ChangeDisplaySettingsExW` 仅分离非主屏的 VDD 显示器（绝不触碰物理屏或第三方虚拟屏），实机确认停止后虚拟屏立即从桌面消失且 VDD 驱动保持健康在线。
-- **IddCx 间接适配器 LUID 亲和性**：Windows IddCx 虚拟屏在 DXGI/DisplayConfig 中始终拥有独立的间接适配器 LUID（与物理 GPU LUID 不同），但 DXGI 会在 `adapter_name` 中上报绑定的实际渲染 GPU 描述（如 `NVIDIA GeForce RTX 5060 Laptop GPU`）。DisplayStretch 对虚拟屏按绑定的 `adapter_name` 判断同卡亲和性，绑定不同 GPU 时仍报跨卡警告。
+默认仅在 A3 / B 输出期间启用虚拟屏。停止输出后助手停用 MttVDD，Windows 仍保留驱动。若打开程序前已有其他应用启用的 MttVDD，可点击“移除闲置虚拟屏”。这会影响该设备提供的全部虚拟屏。更多说明见 [VDD 使用与实现](docs/VDD.md)。
 
 ## 9. 性能与资源实测（0.1.0）
 
@@ -264,13 +248,13 @@ target\release\displaystretch.exe --version
 ## 11. 已知问题与限制
 
 1. **DRM/HDCP**：WGC 对受保护视频表面常只返回黑帧，不提供“这是受保护内容”的错误码。DisplayStretch 会检测窗口捕获保护标志、WGC Closed/错误、窗口最小化/关闭，并对 2 秒无帧发出提示；但无法在不读取 GPU 像素（CPU readback 会破坏零拷贝与隐私设计）的前提下，把“受保护黑帧”与“源内容本来全黑”100% 区分。界面/文档已说明这一限制。受保护内容本身也不保证可被合法捕获。
-2. **VDD/虚拟屏**：见第 8 节与 docs/VDD.md；真实 VDD `26.12.3.103` 的 A3、模式 B、UAC helper 与无残留清理已实机通过，但 PowerPoint 演讲者视图、UAC 取消现场点击及旧式冒号协议（`DISPLAY_COUNT:n`）未实机验证。上游驱动本身的 `ReloadDriver(hPipe)` 缺陷已被本实现规避（优先用 `pnputil /restart-device` 与用户态扩展分离）。
+2. **VDD/虚拟屏**  内置安装与设备待机流程尚未实机验证。旧版捕获数据见第 9 节。
 3. **HDR**：已验证 scRGB 交换链、FP16 捕获、SDR↔HDR 格式转换与回退路径可运行；未做色彩仪测量、HDR 元数据（HDR10 static metadata）直通或 HDR→SDR 感知色调映射；HDR→SDR 是线性裁剪回退。WGC FP16 是否能捕获特定 HDR 桌面/受保护内容取决于系统与显卡驱动，失败时会回退/提示。
 4. **实机输入**：本会话桌面自动化不提供系统级键盘输入；已验证热键成功注册和看门狗收到 `WM_HOTKEY` 消息后的完整处理，但未用物理键盘实际按下。副屏四角鼠标拖动未用物理鼠标实际点击；其引擎轮询/命中/归一化更新逻辑与校准层手柄由 GPU 测试/代码审阅覆盖。
 5. **多屏高级验证**：未测试真实热拔出、目标模式切换中途恢复、4 屏以上、不同 DPI 混合（本机 150%）、4K 200% 缩放、120 Hz 输入满帧与 1–2 帧延迟仪器化、多个虚拟屏冲突、核显+独显跨卡捕获的现场行为。对应错误处理代码存在，但不等于通过现场验收。
 6. **配置导入/导出**使用路径文本输入而非原生文件选择对话框；这是刻意的轻量实现（所有按钮均实际读写本地 JSON）。
 7. **0.1.0 Release 体积** 5.44 MiB，略超 3–5 MB 的尽量目标；托盘常驻 15.2–33 MB 与空闲 CPU 0% 达标；控制面板打开时约 100 MB 属于按需 UI/D3D 资源，关闭即释放。
-8. **代码签名** 0.2.0 的主程序和安装包均未签名。
+8. **代码签名** 0.3.0 的主程序和安装包均未签名。
 9. 本程序无常驻管理员组件、网络代码、遥测、截图缓存、自动更新或自启动注册（本机按用户授权单独安装了开源签名 VDD 驱动）。
 
 ## 12. 未实现功能及原因
@@ -278,7 +262,7 @@ target\release\displaystretch.exe --version
 - **DXGI Desktop Duplication 回退捕获**、**自定义 3D LUT**：需求中列为后续可扩展方向，不属于当前 P0/P1/P2 必须功能，未实现；捕获接口与后处理已分离（`capture_wgc` 只交付 D3D11 纹理，`render_d3d11` 只消费 SRV + RenderPlan），便于后续接入。
 - **以 CPU 读回像素来可靠识别 DRM/HDCP 黑帧**：未实现且有意避免——会违反“捕获画面只在显存中流转、绝不写盘/保持零拷贝”的约束。替代措施是窗口捕获保护检测、WGC 错误/关闭检测、无帧提示和文档说明。
 - **完整 HDR→SDR 感知色调映射**：未实现；当前为确定性线性缩放+裁剪回退，避免引入不受控的第三方 tonemap 曲线。HDR 目标直通不受影响。
-- **自动下载/安装 VDD 驱动**：未实现；驱动安装是需管理员/重启的系统级变更，本程序只提供桥接、诊断、提权 helper 与安装入口指引（README/docs、打开配置目录）。
+
 - **未完成的实机验收**：PowerPoint 演讲者视图、UAC 取消现场点击、物理键盘热键、副屏鼠标拖动、真实 LED 墙校准读数、120 Hz/延迟计量、多屏热拔出、真双显卡跨卡捕获等（原因见上，需要相应硬件/软件/人工环境）。
 
 ## 13. 代码结构与开发辅助
@@ -300,4 +284,4 @@ target\release\displaystretch.exe --version
 
 ## 许可证
 
-MIT（见 `Cargo.toml`；第三方 crate 遵循各自许可证）。本项目不包含或再分发 VDD 驱动、第三方中文字体或用户截图。
+项目采用 MIT 许可证。内置 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) 的许可见 [assets/vdd/LICENSE.txt](assets/vdd/LICENSE.txt)。第三方依赖遵循各自许可证。

@@ -32,7 +32,8 @@ try {
         if ($result.ExitCode -ne 0) { throw "Package extraction failed ($($result.ExitCode))" }
         $files = @(
             @($exe.FullName, 'displaystretch.exe'),
-            @('LICENSE', 'LICENSE.txt')
+            @('LICENSE', 'LICENSE.txt'),
+            @('assets\vdd\LICENSE.txt', 'LICENSE-VirtualDisplayDriver.txt')
         )
         foreach ($pair in $files) {
             $file = Join-Path $testDir $pair[1]
@@ -40,7 +41,18 @@ try {
                 throw "Package mismatch: $file"
             }
         }
-        Write-Host "Verified release binary and license in $testDir"
+        # Latin-1 maps each byte to a distinct character, so ordinal search
+        # checks the original signed package bytes without text conversion.
+        $encoding = [Text.Encoding]::GetEncoding(28591)
+        $binary = $encoding.GetString([IO.File]::ReadAllBytes((Join-Path $testDir 'displaystretch.exe')))
+        foreach ($name in @('MttVDD.inf', 'MttVDD.cat', 'MttVDD.dll', 'vdd_settings.xml')) {
+            $asset = Get-Item -LiteralPath (Join-Path 'assets\vdd\x64' $name)
+            $bytes = $encoding.GetString([IO.File]::ReadAllBytes($asset.FullName))
+            if (-not $bytes.Length -or $binary.IndexOf($bytes, [StringComparison]::Ordinal) -lt 0) {
+                throw "Embedded driver file missing or modified: $name"
+            }
+        }
+        Write-Host "Verified release binary, embedded driver and both licenses in $testDir"
     }
     $hash = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash
     "$hash  $($setup.Name)" | Set-Content -LiteralPath "$($setup.FullName).sha256" -Encoding ascii

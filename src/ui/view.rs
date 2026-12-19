@@ -11,8 +11,8 @@ use crate::calibration::{
     validate_quad,
 };
 use crate::model::{
-    APP_NAME, DisplayInfo, EnginePhase, LogLevel, OutputMode, SamplingFilter, SourceChoice,
-    ThemePreference,
+    APP_NAME, DisplayInfo, EngineCommand, EnginePhase, LogLevel, OutputMode, SamplingFilter,
+    SourceChoice, ThemePreference,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -153,7 +153,14 @@ pub(super) fn show(
                             .stroke(Stroke::NONE)
                             .min_size(egui::vec2(116., 38.));
                     if ui
-                        .add_enabled(snapshot.phase != EnginePhase::Stopping, button)
+                        .add_enabled(
+                            !snapshot.vdd_busy
+                                && snapshot.phase != EnginePhase::Stopping
+                                && (active
+                                    || !settings.mode.needs_vdd()
+                                    || snapshot.vdd.can_start()),
+                            button,
+                        )
                         .clicked()
                     {
                         if active {
@@ -177,6 +184,7 @@ pub(super) fn show(
                         }
                     } else if !calibrating
                         && state.ui.page == Page::Geometry
+                        && !snapshot.vdd_busy
                         && ui
                             .add(egui::Button::new("进入校准").min_size(egui::vec2(100., 38.)))
                             .clicked()
@@ -577,6 +585,62 @@ fn output_control_section(
                 }
             });
         });
+        let unused_adapter = settings.virtual_display.disable_on_exit
+            && snapshot.vdd.installed
+            && !snapshot.vdd.standby;
+        if !active
+            && (!snapshot.vdd.can_start()
+                || snapshot.vdd_busy
+                || snapshot.vdd_feedback.is_some()
+                || unused_adapter)
+        {
+            ui.horizontal_wrapped(|ui| {
+                pill(
+                    ui,
+                    snapshot.vdd.short_label(),
+                    if snapshot.vdd.can_start() {
+                        pal.success
+                    } else {
+                        pal.warning
+                    },
+                    pal,
+                );
+                if !snapshot.vdd_busy
+                    && !snapshot.vdd.installed
+                    && snapshot.vdd.can_install
+                    && ui
+                        .button("一键安装虚拟屏驱动")
+                        .on_hover_text("安装内置 MttVDD x64 驱动，需要 Windows 管理员授权")
+                        .clicked()
+                {
+                    state.send_command(EngineCommand::InstallVdd);
+                }
+                if !snapshot.vdd_busy
+                    && unused_adapter
+                    && ui
+                        .button("移除闲置虚拟屏")
+                        .on_hover_text("停用 MttVDD 提供的全部虚拟屏。请确保其他应用没有在使用它。")
+                        .clicked()
+                {
+                    state.send_command(EngineCommand::ShutdownVirtualDisplay);
+                }
+                if ui.button("驱动管理").clicked() {
+                    state.ui.page = Page::Settings;
+                }
+                muted(
+                    ui,
+                    pal,
+                    snapshot
+                        .vdd_feedback
+                        .as_deref()
+                        .unwrap_or(if unused_adapter {
+                            "此设备已启用，可能正被其他程序使用"
+                        } else {
+                            "仅 A3 和 B 需要此驱动"
+                        }),
+                );
+            });
+        }
         if !active {
             let check = logic::check_start(settings, snapshot, settings.mode);
             if let Some(message) = check.guidance.or_else(|| check.errors.into_iter().next()) {
@@ -1311,6 +1375,117 @@ fn advanced_section(
     card(ui, pal, |ui| {
         ui.set_width(ui.available_width());
         section_title(ui, pal, "虚拟显示器  ·  A3 / B");
+        let vdd = &snapshot.vdd;
+        let idle = !snapshot.phase.is_active() && !snapshot.vdd_busy;
+        ui.horizontal_wrapped(|ui| {
+            pill(
+                ui,
+                vdd.short_label(),
+                if vdd.can_start() {
+                    pal.success
+                } else {
+                    pal.warning
+                },
+                pal,
+            );
+            if snapshot.vdd_busy {
+                ui.spinner();
+            } else {
+                if vdd.can_install && (!vdd.can_start() || vdd.standby) {
+                    let label = if vdd.installed {
+                        "修复驱动"
+                    } else {
+                        "一键安装驱动"
+                    };
+                    if ui
+                        .add_enabled(idle, egui::Button::new(label))
+                        .on_hover_text(
+                            "使用内置 MttVDD 26.12.3.103 x64，保留已有配置。需要管理员授权。",
+                        )
+                        .clicked()
+                    {
+                        state.send_command(EngineCommand::InstallVdd);
+                    }
+                }
+                if vdd.installed
+                    && !vdd.standby
+                    && ui
+                        .add_enabled(idle, egui::Button::new("移除虚拟屏"))
+                        .on_hover_text("停用 MttVDD 设备，移除它提供的所有虚拟屏。保留驱动及配置。")
+                        .clicked()
+                {
+                    state.send_command(EngineCommand::ShutdownVirtualDisplay);
+                }
+                if ui.button("重新检测").clicked() {
+                    state.send_command(EngineCommand::ProbeVdd);
+                }
+            }
+        });
+        if let Some(message) = &snapshot.vdd_feedback {
+            ui.label(
+                RichText::new(message)
+                    .size(13.)
+                    .color(if snapshot.vdd_busy {
+                        pal.accent
+                    } else {
+                        pal.text_secondary
+                    }),
+            );
+        }
+        muted(ui, pal, &vdd.detail);
+        if let Some(error) = &vdd.probe_error {
+            if error != &vdd.detail {
+                ui.label(RichText::new(error).color(pal.warning).size(12.5));
+            }
+        }
+        ui.collapsing("驱动详情和许可", |ui| {
+            muted(
+                ui,
+                pal,
+                format!(
+                    "内置 MttVDD 26.12.3.103 · x64    |    A3 / B {}    |    活动虚拟屏{}",
+                    if vdd.can_start() {
+                        "可用"
+                    } else {
+                        "不可用"
+                    },
+                    if vdd.display_present {
+                        "存在"
+                    } else {
+                        "未连接"
+                    }
+                ),
+            );
+            muted(ui, pal, format!("配置文件  {}", vdd.config_path));
+            muted(
+                ui,
+                pal,
+                format!(
+                    "控制管道  {}  ·  {}",
+                    vdd.pipe_name,
+                    if vdd.standby {
+                        "待机"
+                    } else if vdd.pipe_reachable {
+                        "已响应"
+                    } else {
+                        "未连接"
+                    }
+                ),
+            );
+            if ui
+                .add_enabled(vdd.config_present, egui::Button::new("打开配置目录"))
+                .clicked()
+            {
+                match theme::open_vdd_config_directory() {
+                    Ok(()) => state.set_toast(ToastKind::Info, "已请求打开 VDD 配置目录。"),
+                    Err(error) => {
+                        state.set_toast(ToastKind::Error, format!("无法打开 VDD 配置目录，{error}"));
+                    }
+                }
+            }
+            muted(ui, pal, crate::platform::vdd_bridge::DRIVER_LICENSE);
+        });
+        ui.separator();
         let mut prefs = settings.virtual_display.clone();
         let saved_size = (prefs.b_width, prefs.b_height);
         if state.ui.b_baseline != saved_size {
@@ -1402,16 +1577,27 @@ fn advanced_section(
             {
                 changed = true;
             }
-            if ui
-                .checkbox(
-                    &mut prefs.disable_on_exit,
-                    "停止/退出时禁用虚拟屏（避免幽灵副屏）",
-                )
-                .changed()
-            {
-                changed = true;
-            }
         });
+        if ui
+            .add_enabled(
+                idle,
+                egui::Checkbox::new(
+                    &mut prefs.disable_on_exit,
+                    "非活动时从 Windows 显示设置移除虚拟屏",
+                ),
+            )
+            .changed()
+        {
+            changed = true;
+            if prefs.disable_on_exit && vdd.installed && !vdd.standby {
+                state.send_command(EngineCommand::ShutdownVirtualDisplay);
+            }
+        }
+        muted(
+            ui,
+            pal,
+            "启用后，开始输出时请求管理员授权，停止时停用 MttVDD 及其全部虚拟屏。驱动和配置会保留。",
+        );
         if changed {
             state.write_settings(|s| s.virtual_display = prefs.clone());
         }
@@ -1455,50 +1641,6 @@ fn advanced_section(
             ui,
             pal,
             "VDD 按 DXGI 适配器描述绑定 GPU；若虚拟屏实际 LUID 与目标不同，会显示跨显卡警告。",
-        );
-
-        ui.add_space(4.0);
-        let vdd = &snapshot.vdd;
-        ui.horizontal_wrapped(|ui| {
-            let ready = vdd.ready();
-            pill(
-                ui,
-                vdd.short_label(),
-                if ready { pal.success } else { pal.warning },
-                pal,
-            );
-            if ui.button("重新探测 VDD").clicked() {
-                state.send_command(crate::model::EngineCommand::ProbeVdd);
-            }
-            if ui.button("打开 VDD 配置目录").clicked() {
-                match theme::open_vdd_config_directory() {
-                    Ok(()) => state.set_toast(ToastKind::Info, "已请求打开 VDD 配置目录。"),
-                    Err(error) => {
-                        state.set_toast(ToastKind::Error, format!("无法打开 VDD 配置目录：{error}"))
-                    }
-                }
-            }
-        });
-        muted(
-            ui,
-            pal,
-            format!(
-                "配置：{} · 管道：{} · 显示存在：{}",
-                vdd.config_path,
-                vdd.pipe_name,
-                if vdd.display_present { "是" } else { "否" }
-            ),
-        );
-        if !vdd.detail.trim().is_empty() {
-            muted(ui, pal, &vdd.detail);
-        }
-        if let Some(error) = &vdd.probe_error {
-            ui.label(RichText::new(error).color(pal.warning).size(12.5));
-        }
-        muted(
-            ui,
-            pal,
-            "仅 A3 / B 模式需要虚拟显示器驱动。更改驱动配置时可能需要管理员授权。",
         );
     });
     ui.add_space(8.);

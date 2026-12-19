@@ -170,7 +170,7 @@ pub(crate) fn output_size(settings: &AppSettings, snapshot: &EngineSnapshot) -> 
 
 /// True when the VDD may be used for A3/B: probe succeeded, no probe error.
 pub(crate) fn vdd_usable(snapshot: &EngineSnapshot) -> bool {
-    snapshot.vdd.ready() && snapshot.vdd.probe_error.is_none()
+    !snapshot.vdd_busy && snapshot.vdd.can_start()
 }
 
 /// A specific, actionable reason why A3/B cannot be used right now.
@@ -178,29 +178,19 @@ pub(crate) fn vdd_block_reason(snapshot: &EngineSnapshot) -> Option<String> {
     if vdd_usable(snapshot) {
         return None;
     }
-    if let Some(error) = snapshot.vdd.probe_error.as_deref() {
-        if !error.trim().is_empty() {
-            return Some(format!(
-                "虚拟显示器驱动（VDD）探测失败：{}。请确认 VDD 已安装、命名管道可达且配置文件存在，\
-                 然后在“驱动与高级设置”中点击“探测 VDD”；模式 A3 / B 暂不可用。",
-                error.trim()
-            ));
-        }
+    if snapshot.vdd_busy {
+        return Some("VDD 正在处理驱动操作，请稍候。".into());
     }
-    if !snapshot.vdd.ready() {
-        let detail = snapshot.vdd.detail.trim();
-        return Some(format!(
-            "虚拟显示器驱动（VDD）未就绪（{}）。{}请安装 Virtual Display Driver，并在“驱动与高级设置”中\
-             点击“探测 VDD”；模式 A3 / B 在 VDD 就绪前不可用，A1 / A2 仍可使用。",
-            snapshot.vdd.short_label(),
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!("驱动报告：{detail}。")
-            }
-        ));
-    }
-    None
+    let vdd = &snapshot.vdd;
+    let reason = vdd
+        .probe_error
+        .as_deref()
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or(&vdd.detail);
+    Some(format!(
+        "{}。{reason} 请在“驱动与高级设置”中检查 VDD。",
+        vdd.short_label()
+    ))
 }
 
 /// Why no output can be started because of the target selection.
@@ -283,6 +273,9 @@ pub(crate) fn mode_problem(
             if let Some(reason) = vdd_block_reason(snapshot) {
                 return Some(reason);
             }
+            if selected_display(settings, snapshot).is_some_and(|d| d.is_vdd) {
+                return Some("A3 / B 使用 MttVDD 作为信号源，请选择其他输出目标。".into());
+            }
             let (output_w, output_h, _) = output_size(settings, snapshot);
             match mode {
                 OutputMode::VirtualStandard => {
@@ -334,6 +327,9 @@ pub(crate) fn check_start(
 ) -> StartCheck {
     let target = selected_display(settings, snapshot).cloned();
     let mut errors = Vec::new();
+    if snapshot.vdd_busy && !mode.needs_vdd() {
+        errors.push("驱动操作进行中，请稍后再启动输出。".into());
+    }
     if let Some(error) = target_error(settings, snapshot) {
         errors.push(error);
     }
@@ -368,6 +364,9 @@ pub(crate) fn check_calibration(
     settings: &AppSettings,
     snapshot: &EngineSnapshot,
 ) -> Result<Option<String>, String> {
+    if snapshot.vdd_busy {
+        return Err("驱动操作进行中，请稍后进入校准。".into());
+    }
     if let Some(error) = target_error(settings, snapshot) {
         return Err(error);
     }
@@ -545,6 +544,8 @@ mod tests {
             ],
             vdd: VddStatus {
                 installed: true,
+                standby: false,
+                can_install: true,
                 pipe_reachable: true,
                 config_present: true,
                 config_path: "C:\\VirtualDisplayDriver\\config.txt".into(),
@@ -725,6 +726,27 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("已关闭或不在当前窗口列表"))
         );
+    }
+
+    #[test]
+    fn parked_vdd_can_wake_without_a_pipe_but_requires_a_valid_installation() {
+        let mut snapshot = ready_snapshot();
+        snapshot.vdd.pipe_reachable = false;
+        assert!(!vdd_usable(&snapshot));
+        snapshot.vdd.standby = true;
+        assert!(!snapshot.vdd.ready());
+        assert!(vdd_usable(&snapshot));
+        snapshot.vdd_busy = true;
+        assert!(!vdd_usable(&snapshot));
+        snapshot.vdd_busy = false;
+        snapshot.vdd.probe_error = Some("missing binary".into());
+        assert!(!vdd_usable(&snapshot));
+        snapshot.vdd.probe_error = None;
+        snapshot.vdd.config_present = false;
+        assert!(!vdd_usable(&snapshot));
+        snapshot.vdd.config_present = true;
+        snapshot.vdd.installed = false;
+        assert!(!vdd_usable(&snapshot));
     }
 
     #[test]
